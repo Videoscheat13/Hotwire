@@ -1,0 +1,1629 @@
+//! Everything that isn't UI: settings, GitHub releases, download + install with backup,
+//! the game folder, options.ini and starting the game.
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const REPO: &str = "larpcity/larp";
+pub const GAME_EXE: &str = "game_scarlett_master.exe";
+const UA: &str = "hotwire-larp-launcher";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Belong to the player: never overwritten by an update.
+const KEEP_DIRS: [&str; 5] = ["cache", "data", "logs", "mods", "mfg"];
+const KEEP_FILES: [&str; 4] = ["game-dir.txt", "options.ini", "controls.ini", "settings.ini"];
+
+pub type Res<T> = Result<T, String>;
+fn err<E: ToString>(e: E) -> String {
+    e.to_string()
+}
+
+// ------------------------------------------------------------------ channels
+
+pub struct Channel {
+    pub key: &'static str,
+    pub label: &'static str,
+    amd: bool,
+    pub pre: bool,
+}
+
+pub const CHANNELS: [Channel; 4] = [
+    Channel { key: "nvidia", label: "NVIDIA (stable)", amd: false, pre: false },
+    Channel { key: "nvidia-test", label: "NVIDIA (newest test)", amd: false, pre: true },
+    Channel { key: "amd", label: "AMD Radeon (stable)", amd: true, pre: false },
+    Channel { key: "amd-test", label: "AMD Radeon (newest test)", amd: true, pre: true },
+];
+
+pub fn channel(key: &str) -> &'static Channel {
+    CHANNELS.iter().find(|c| c.key == key).unwrap_or(&CHANNELS[0])
+}
+
+impl Channel {
+    fn matches(&self, asset: &str) -> bool {
+        let a = asset.to_ascii_lowercase();
+        if !a.starts_with("larp-v") {
+            return false;
+        }
+        if self.amd {
+            a.ends_with("-windows-amd-full.zip")
+        } else {
+            a.ends_with("-windows-full.zip") || a.ends_with("-windows-nvidia-full.zip")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ paths + settings
+
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_root() -> PathBuf {
+    exe_dir().join("Larp")
+}
+
+/// %LOCALAPPDATA%\Hotwire: Hotwire's settings, downloads and backups, so only Hotwire.exe
+/// sits in the folder it is started from.
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(exe_dir);
+    base.join("Hotwire")
+}
+
+/// Where downloads are unpacked: removed again after each install or repair.
+pub fn download_dir() -> PathBuf {
+    app_dir().join("download")
+}
+
+fn backup_root() -> PathBuf {
+    app_dir().join("backup")
+}
+
+pub fn backup_root_display() -> String {
+    backup_root().display().to_string()
+}
+
+fn read_ini(path: &Path) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    if let Ok(s) = fs::read_to_string(path) {
+        for line in s.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                m.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    m
+}
+
+fn write_ini(path: &Path, m: &BTreeMap<String, String>) -> Res<()> {
+    let s: String = m.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+    fs::write(path, s).map_err(err)
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub larp_dir: Option<PathBuf>,
+    pub channel: String,
+    pub console: String,
+    pub auto_update: bool,
+    pub intro: bool,
+    /// "<folder>|<time>" of a save the player said No to importing, so we don't ask again.
+    pub ignored_save: String,
+    /// Install new versions of Hotwire itself by itself.
+    pub auto_self: bool,
+}
+
+impl Settings {
+    fn file() -> PathBuf {
+        app_dir().join("settings.ini")
+    }
+
+    pub fn load() -> Self {
+        let m = read_ini(&Self::file());
+        let get = |k: &str| m.get(k).filter(|v| !v.is_empty()).cloned();
+        Settings {
+            larp_dir: get("larpDir").map(PathBuf::from),
+            channel: get("channel").unwrap_or_else(|| detect_channel().to_string()),
+            console: get("console").unwrap_or_else(|| "series-x".into()),
+            auto_update: get("autoUpdate").map(|v| v != "0").unwrap_or(true),
+            intro: get("intro").map(|v| v == "1").unwrap_or(false),
+            ignored_save: get("ignoredSave").unwrap_or_default(),
+            auto_self: get("autoUpdateHotwire").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+
+    pub fn save(&self) {
+        let mut m = BTreeMap::new();
+        if let Some(d) = &self.larp_dir {
+            m.insert("larpDir".into(), d.display().to_string());
+        }
+        m.insert("channel".into(), self.channel.clone());
+        m.insert("console".into(), self.console.clone());
+        m.insert("autoUpdate".into(), if self.auto_update { "1" } else { "0" }.into());
+        m.insert("intro".into(), if self.intro { "1" } else { "0" }.into());
+        m.insert("autoUpdateHotwire".into(), if self.auto_self { "1" } else { "0" }.into());
+        if !self.ignored_save.is_empty() {
+            m.insert("ignoredSave".into(), self.ignored_save.clone());
+        }
+        let _ = fs::create_dir_all(app_dir());
+        let _ = write_ini(&Self::file(), &m);
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.larp_dir.clone().unwrap_or_else(default_root)
+    }
+}
+
+// ------------------------------------------------------------------ system
+
+#[derive(Clone, Default)]
+pub struct Gpu {
+    pub name: String,
+    pub driver: String,
+    pub nvidia: bool,
+    pub amd: bool,
+}
+
+fn hidden(cmd: &mut Command) -> &mut Command {
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+pub fn gpu() -> Gpu {
+    let out = hidden(Command::new("powershell.exe").args([
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.DriverVersion }",
+    ]))
+    .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let all: Vec<Gpu> = text
+        .lines()
+        .filter_map(|l| l.trim().split_once('|'))
+        .map(|(n, d)| {
+            let lower = n.to_ascii_lowercase();
+            Gpu {
+                name: n.to_string(),
+                driver: d.to_string(),
+                nvidia: lower.contains("nvidia"),
+                amd: lower.contains("amd") || lower.contains("radeon"),
+            }
+        })
+        .collect();
+    // Prefer the NVIDIA card, then a Radeon that isn't the integrated "Radeon(TM) Graphics".
+    let pick = all
+        .iter()
+        .find(|g| g.nvidia)
+        .or_else(|| all.iter().find(|g| g.amd && g.name != "AMD Radeon(TM) Graphics"))
+        .or_else(|| all.first())
+        .cloned();
+    let Some(mut g) = pick else { return Gpu { name: "unknown".into(), ..Default::default() } };
+    for p in ["NVIDIA GeForce ", "NVIDIA ", "AMD "] {
+        if let Some(rest) = g.name.strip_prefix(p) {
+            g.name = rest.to_string();
+            break;
+        }
+    }
+    g.name = g.name.replace("(TM)", "").trim().to_string();
+    if g.nvidia {
+        // Windows driver 32.0.16.2114 is NVIDIA driver 621.14.
+        let parts: Vec<&str> = g.driver.split('.').collect();
+        if parts.len() == 4 {
+            let s = format!("{}{}", parts[2], parts[3]);
+            if s.len() >= 5 {
+                let s = &s[s.len() - 5..];
+                g.driver = format!("{}.{}", &s[..3], &s[3..]);
+            }
+        }
+    }
+    g
+}
+
+pub fn detect_channel() -> &'static str {
+    let g = gpu();
+    if g.amd && !g.nvidia { "amd" } else { "nvidia" }
+}
+
+pub fn is_larp_folder(d: &Path) -> bool {
+    d.join("bin").join("larp.exe").is_file()
+}
+
+/// Looks a few folders deep in the usual places for existing Larp folders (ones with bin\larp.exe).
+pub fn find_existing_larp_folders() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for d in ["Downloads", "Desktop", "Documents"] {
+            roots.push(home.join(d));
+        }
+    }
+    roots.push(exe_dir());
+    for letter in b'C'..=b'Z' {
+        for n in ["Games", "Larp", "LARP"] {
+            roots.push(PathBuf::from(format!("{}:\\{}", letter as char, n)));
+        }
+    }
+    let mut found = Vec::new();
+    let mut budget = 6000;
+    for r in roots {
+        scan(&r, 0, &mut found, &mut budget);
+    }
+    let dl = download_dir();
+    found.retain(|d| !d.starts_with(&dl));
+    found.sort();
+    found.dedup();
+    found.sort_by_key(|d| std::cmp::Reverse(fs::metadata(d.join("bin").join("larp.exe")).and_then(|m| m.modified()).ok()));
+    found
+}
+
+fn scan(dir: &Path, depth: u32, found: &mut Vec<PathBuf>, budget: &mut i32) {
+    *budget -= 1;
+    if *budget <= 0 || !dir.is_dir() {
+        return;
+    }
+    if is_larp_folder(dir) {
+        found.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= 3 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() && !name.starts_with('.') && name != "node_modules" {
+            scan(&p, depth + 1, found, budget);
+        }
+    }
+}
+
+pub fn count_dlls(root: &Path, sub: &str) -> usize {
+    fs::read_dir(root.join("bin").join(sub))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The upscaler DLLs LARP loads from bin\dlss (NVIDIA) and bin\fsr (AMD), and what each one does.
+pub fn dll_names(kind: &str) -> &'static [(&'static str, &'static str)] {
+    if kind == "fsr" {
+        &[
+            ("amd_fidelityfx_upscaler_dx12.dll", "FSR upscaling"),
+            ("amd_fidelityfx_framegeneration_dx12.dll", "FSR frame generation"),
+            ("amd_fidelityfx_loader_dx12.dll", "FidelityFX loader"),
+        ]
+    } else {
+        &[
+            ("nvngx_dlss.dll", "DLSS Super Resolution (upscaling)"),
+            ("nvngx_dlssg.dll", "DLSS Frame Generation"),
+            ("nvngx_dlssd.dll", "DLSS Ray Reconstruction"),
+        ]
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Dll {
+    pub name: String,
+    pub what: String,
+    /// The file's size, or None when it is missing.
+    pub size: Option<u64>,
+}
+
+/// Every DLL LARP expects in bin\<kind>, found or not, then any other DLL that is there.
+pub fn dlls(root: &Path, kind: &str) -> Vec<Dll> {
+    let dir = root.join("bin").join(kind);
+    let mut present: Vec<(String, u64)> = fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+                .map(|e| (e.file_name().to_string_lossy().to_string(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out: Vec<Dll> = dll_names(kind)
+        .iter()
+        .map(|(n, what)| {
+            let at = present.iter().position(|(p, _)| p.eq_ignore_ascii_case(n));
+            Dll { name: n.to_string(), what: what.to_string(), size: at.map(|i| present.remove(i).1) }
+        })
+        .collect();
+    present.sort();
+    out.extend(present.into_iter().map(|(n, s)| Dll { name: n, what: "Other DLL".into(), size: Some(s) }));
+    out
+}
+
+/// Copies `from` into bin\<kind> as `name`. The file must have exactly that name.
+pub fn add_dll(root: &Path, kind: &str, name: &str, from: &Path) -> Res<()> {
+    let picked = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if !picked.eq_ignore_ascii_case(name) {
+        return Err(format!("That file is {picked}, not {name}. Pick the file with exactly that name."));
+    }
+    let dir = root.join("bin").join(kind);
+    fs::create_dir_all(&dir).map_err(err)?;
+    fs::copy(from, dir.join(name)).map(|_| ()).map_err(err)
+}
+
+// ------------------------------------------------------------------ installed version
+
+fn installed_file(root: &Path) -> PathBuf {
+    root.join(".launcher-installed.ini")
+}
+
+pub fn installed_tag(root: &Path) -> Option<String> {
+    if !is_larp_folder(root) {
+        return None;
+    }
+    read_ini(&installed_file(root)).get("tag").filter(|t| !t.is_empty()).cloned()
+}
+
+/// Every run of exactly 64 hex digits in a text.
+fn hex64_runs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 64 {
+                out.push(s[start..i].to_ascii_uppercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A version like v1.2.3 or v1.2.3-amd.2 in a folder path.
+fn version_in_path(p: &Path) -> Option<String> {
+    let s = p.display().to_string();
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if b[i] != b'v' || !boundary {
+            continue;
+        }
+        let rest = &s[i + 1..];
+        let ver: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let ver = ver.trim_end_matches('.');
+        if ver.split('.').count() == 3 && ver.split('.').all(|x| !x.is_empty()) {
+            let mut tag = format!("v{ver}");
+            let after = &rest[ver.len()..];
+            if let Some(a) = after.strip_prefix("-amd") {
+                tag.push_str("-amd");
+                if let Some(n) = a.strip_prefix('.') {
+                    let n: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !n.is_empty() {
+                        tag.push('.');
+                        tag.push_str(&n);
+                    }
+                }
+            }
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// For a Larp folder Hotwire didn't install: match bin\larp.exe against the larp.exe
+/// SHA-256 each release lists, then fall back to a version in the folder path.
+pub fn identify_installed(root: &Path, releases: &[Release]) -> Option<String> {
+    let exe = root.join("bin").join("larp.exe");
+    let hash = sha256_file(&exe).ok()?;
+    let tag = releases
+        .iter()
+        .find(|r| hex64_runs(r.body.as_deref().unwrap_or("")).contains(&hash))
+        .map(|r| r.tag_name.clone())
+        .or_else(|| version_in_path(root))?;
+    let mut m = BTreeMap::new();
+    m.insert("tag".to_string(), tag.clone());
+    m.insert("sha256".to_string(), hash);
+    let _ = write_ini(&installed_file(root), &m);
+    Some(tag)
+}
+
+// ------------------------------------------------------------------ GitHub
+
+#[derive(Deserialize, Clone)]
+pub struct Asset {
+    pub name: String,
+    pub browser_download_url: String,
+    pub size: u64,
+    pub digest: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Release {
+    pub tag_name: String,
+    pub body: Option<String>,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub published_at: Option<String>,
+    pub assets: Vec<Asset>,
+}
+
+impl Release {
+    /// A test build: one marked pre-release, except AMD builds. The LARP team marks every AMD
+    /// build a pre-release, so a plain `-amd` or `-amd.N` tag counts as AMD's stable build.
+    pub fn is_test(&self) -> bool {
+        if !self.prerelease {
+            return false;
+        }
+        let tag = self.tag_name.to_ascii_lowercase();
+        let Some(dash) = tag.find('-') else { return true };
+        let suffix = &tag[dash..];
+        let amd_stable = suffix == "-amd"
+            || suffix.strip_prefix("-amd.").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        !amd_stable
+    }
+}
+
+pub struct Found {
+    pub release: Release,
+    pub asset: Asset,
+}
+
+/// HTTPS through Windows' own TLS (SChannel): nothing to compile in C.
+fn tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build()
+}
+
+pub fn fetch_releases() -> Res<Vec<Release>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
+        .into();
+    let mut resp = agent
+        .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=40"))
+        .header("User-Agent", UA)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(err)?;
+    let text = resp.body_mut().read_to_string().map_err(err)?;
+    let mut list: Vec<Release> = serde_json::from_str(&text).map_err(err)?;
+    list.retain(|r| !r.draft);
+    // ISO-8601 dates sort as text.
+    list.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Ok(list)
+}
+
+pub fn find_latest(releases: &[Release], ch: &Channel) -> Option<Found> {
+    releases.iter().filter(|r| ch.pre || !r.is_test()).find_map(|r| {
+        r.assets
+            .iter()
+            .find(|a| ch.matches(&a.name))
+            .map(|a| Found { release: r.clone(), asset: a.clone() })
+    })
+}
+
+/// The release with this tag, and its package for the channel's GPU maker.
+pub fn find_tag(releases: &[Release], tag: &str, ch: &Channel) -> Option<Found> {
+    let r = releases.iter().find(|r| r.tag_name == tag)?;
+    r.assets.iter().find(|a| ch.matches(&a.name)).map(|a| Found { release: r.clone(), asset: a.clone() })
+}
+
+pub fn expected_hash(f: &Found) -> Option<String> {
+    if let Some(h) = f.asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
+        if h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Some(h.to_ascii_uppercase());
+        }
+    }
+    // Fall back to the SHA-256 table in the release notes: the first hash after the file name.
+    let body = f.release.body.as_deref().unwrap_or("");
+    let at = body.find(&f.asset.name)?;
+    hex64_runs(&body[at..]).into_iter().next()
+}
+
+pub fn sha256_file(p: &Path) -> Res<String> {
+    let mut file = fs::File::open(p).map_err(err)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Downloads to `dest`, calling `progress(done, total)` as it goes.
+pub fn download(url: &str, dest: &Path, size_hint: u64, mut progress: impl FnMut(u64, u64)) -> Res<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut resp = agent.get(url).header("User-Agent", UA).call().map_err(err)?;
+    let total = resp.body().content_length().unwrap_or(size_hint);
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = fs::File::create(dest).map_err(err)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(err)?;
+        done += n as u64;
+        progress(done, total);
+    }
+    out.flush().map_err(err)
+}
+
+/// Release notes as plain lines (text, is_heading): the part above "Thank you" / build metadata.
+pub fn notes_lines(body: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for raw in body.replace('\r', "").lines() {
+        let l = raw.trim_end();
+        let head = l.starts_with('#');
+        let mut t = l.trim_start_matches('#').trim_start().to_string();
+        if head {
+            let low = t.to_ascii_lowercase();
+            if low.starts_with("thank you") || low.starts_with("build metadata") || low.starts_with("which file") {
+                break;
+            }
+        }
+        if t == "---" {
+            continue;
+        }
+        if let Some(x) = t.strip_prefix("> ").or_else(|| t.strip_prefix('>')) {
+            t = x.to_string();
+        }
+        if let Some(x) = t.strip_prefix("[!") {
+            if let Some((kind, rest)) = x.split_once(']') {
+                t = format!("{kind}:{rest}");
+            }
+        }
+        t = strip_links(&t).replace("**", "").replace('`', "");
+        let indent = t.len() - t.trim_start().len();
+        if let Some(x) = t.trim_start().strip_prefix("- ").or_else(|| t.trim_start().strip_prefix("* ")) {
+            t = format!("{}•  {x}", " ".repeat(indent));
+        }
+        if t.trim().is_empty() && out.last().is_none_or(|(p, _)| p.is_empty()) {
+            continue;
+        }
+        out.push((if t.trim().is_empty() { String::new() } else { t }, head));
+        if out.len() > 160 {
+            break;
+        }
+    }
+    out
+}
+
+/// [text](url) -> text
+fn strip_links(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find("](").map(|c| open + c) else { break };
+        let Some(end) = rest[close..].find(')').map(|e| close + e) else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..close]);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+// ------------------------------------------------------------------ install + backup
+
+fn walk_find_larp_exe(dir: &Path, best: &mut Option<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk_find_larp_exe(&p, best);
+        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"))
+            && p.parent().and_then(|x| x.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && best.as_ref().is_none_or(|b| p.as_os_str().len() < b.as_os_str().len())
+        {
+            *best = Some(p);
+        }
+    }
+}
+
+struct Copier<'a> {
+    root: &'a Path,
+    backup: Option<PathBuf>,
+    backed_up: usize,
+}
+
+impl Copier<'_> {
+    fn file(&mut self, from: &Path, rel: &Path, overwrite: bool) -> Res<()> {
+        let to = self.root.join(rel);
+        if to.exists() {
+            if !overwrite {
+                return Ok(());
+            }
+            if let Some(b) = &self.backup {
+                let bp = b.join(rel);
+                if let Some(parent) = bp.parent() {
+                    fs::create_dir_all(parent).map_err(err)?;
+                }
+                fs::copy(&to, &bp).map_err(err)?;
+                self.backed_up += 1;
+            }
+            if let Ok(meta) = fs::metadata(&to) {
+                let mut perm = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                let _ = fs::set_permissions(&to, perm);
+            }
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        fs::copy(from, &to).map(|_| ()).map_err(|e| format!("{}: {e}", rel.display()))
+    }
+
+    fn tree(&mut self, src: &Path, rel: &Path, overwrite: bool) -> Res<()> {
+        fs::create_dir_all(self.root.join(rel)).map_err(err)?;
+        for e in fs::read_dir(src).map_err(err)?.flatten() {
+            let p = e.path();
+            let r = rel.join(e.file_name());
+            if p.is_dir() {
+                self.tree(&p, &r, overwrite)?;
+            } else {
+                self.file(&p, &r, overwrite)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Installs a downloaded (and hash-checked) FULL zip into `root`. The files it replaces are
+/// backed up first; the player's folders and settings are only added to, never overwritten.
+pub fn install_from_zip(zip_path: &Path, root: &Path, new_tag: &str, sha: &str, old_tag: Option<&str>) -> Res<usize> {
+    let work = zip_path.parent().ok_or("bad download path")?;
+    let ex = work.join("x");
+    let _ = fs::remove_dir_all(&ex);
+    let file = fs::File::open(zip_path).map_err(err)?;
+    zip::ZipArchive::new(file).map_err(err)?.extract(&ex).map_err(err)?;
+
+    let mut exe = None;
+    walk_find_larp_exe(&ex, &mut exe);
+    let exe = exe.ok_or("bin\\larp.exe was not found in the download. Nothing was changed.")?;
+    let src = exe.parent().and_then(Path::parent).ok_or("bad package layout")?.to_path_buf();
+
+    let mut backup = None;
+    if is_larp_folder(root) {
+        let br = backup_root();
+        let _ = fs::remove_dir_all(&br);
+        fs::create_dir_all(br.join("files")).map_err(err)?;
+        let mut m = BTreeMap::new();
+        m.insert("tag".to_string(), old_tag.unwrap_or("unknown").to_string());
+        m.insert("larpDir".to_string(), root.display().to_string());
+        m.insert("replacedBy".to_string(), new_tag.to_string());
+        write_ini(&br.join("backup.ini"), &m)?;
+        backup = Some(br.join("files"));
+    }
+
+    fs::create_dir_all(root).map_err(err)?;
+    let mut c = Copier { root, backup, backed_up: 0 };
+    for e in fs::read_dir(&src).map_err(err)?.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            let keep = KEEP_DIRS.iter().any(|k| k.eq_ignore_ascii_case(&name));
+            c.tree(&p, Path::new(&name), !keep)?;
+        } else {
+            let keep = KEEP_FILES.iter().any(|k| k.eq_ignore_ascii_case(&name));
+            c.file(&p, Path::new(&name), !keep)?;
+        }
+    }
+
+    let mut m = BTreeMap::new();
+    m.insert("tag".to_string(), new_tag.to_string());
+    m.insert("sha256".to_string(), sha.to_string());
+    write_ini(&installed_file(root), &m)?;
+    Ok(c.backed_up)
+}
+
+fn crc32_file(p: &Path) -> Option<u32> {
+    let mut file = fs::File::open(p).ok()?;
+    let mut h = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finalize())
+}
+
+/// Checks the installed files against a downloaded (and hash-checked) FULL zip of the same
+/// version and puts back only the ones that are missing or differ. The player's folders and
+/// settings (cache, data, logs, options.ini, ...) are left alone. Returns (files checked, files fixed).
+pub fn repair_from_zip(zip_path: &Path, root: &Path, mut progress: impl FnMut(usize, usize)) -> Res<(usize, Vec<String>)> {
+    let file = fs::File::open(zip_path).map_err(err)?;
+    let mut z = zip::ZipArchive::new(file).map_err(err)?;
+    // The package's top folder: where bin\larp.exe is.
+    let mut base: Option<PathBuf> = None;
+    for i in 0..z.len() {
+        let e = z.by_index(i).map_err(err)?;
+        let Some(p) = e.enclosed_name() else { continue };
+        let is_exe = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"))
+            && p.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+        if is_exe {
+            let b = p.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+            if base.as_ref().is_none_or(|x| b.as_os_str().len() < x.as_os_str().len()) {
+                base = Some(b);
+            }
+        }
+    }
+    let base = base.ok_or("bin\\larp.exe was not found in the download. Nothing was changed.")?;
+
+    let mut todo = Vec::new();
+    for i in 0..z.len() {
+        let e = z.by_index(i).map_err(err)?;
+        if e.is_dir() {
+            continue;
+        }
+        let Some(rel) = e.enclosed_name().and_then(|p| p.strip_prefix(&base).ok().map(Path::to_path_buf)) else { continue };
+        let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        let kept = match parts.as_slice() {
+            [] => true,
+            [only] => KEEP_FILES.iter().any(|k| k.eq_ignore_ascii_case(only)),
+            [first, ..] => KEEP_DIRS.iter().any(|k| k.eq_ignore_ascii_case(first)),
+        };
+        if !kept {
+            todo.push((i, rel));
+        }
+    }
+
+    let total = todo.len();
+    let mut fixed = Vec::new();
+    for (k, (i, rel)) in todo.into_iter().enumerate() {
+        let mut e = z.by_index(i).map_err(err)?;
+        let to = root.join(&rel);
+        let same = fs::metadata(&to).is_ok_and(|m| m.len() == e.size()) && crc32_file(&to) == Some(e.crc32());
+        if !same {
+            if let Ok(meta) = fs::metadata(&to) {
+                let mut perm = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                let _ = fs::set_permissions(&to, perm);
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(err)?;
+            }
+            let mut out = fs::File::create(&to).map_err(|x| format!("{}: {x}", rel.display()))?;
+            std::io::copy(&mut e, &mut out).map_err(|x| format!("{}: {x}", rel.display()))?;
+            fixed.push(rel.display().to_string());
+        }
+        progress(k + 1, total);
+    }
+    Ok((total, fixed))
+}
+
+pub struct BackupInfo {
+    pub tag: String,
+    pub replaced_by: String,
+    larp_dir: String,
+}
+
+pub fn backup_info() -> Option<BackupInfo> {
+    let br = backup_root();
+    let m = read_ini(&br.join("backup.ini"));
+    if m.is_empty() || !br.join("files").is_dir() {
+        return None;
+    }
+    let g = |k: &str| m.get(k).cloned().unwrap_or_default();
+    Some(BackupInfo { tag: g("tag"), replaced_by: g("replacedBy"), larp_dir: g("larpDir") })
+}
+
+pub fn restore_backup(root: &Path) -> Res<String> {
+    let info = backup_info().ok_or("There is no backup.")?;
+    let same = Path::new(info.larp_dir.trim_end_matches('\\')) == Path::new(root.display().to_string().trim_end_matches('\\'));
+    if !same {
+        return Err(format!("The backup is of another Larp folder: {}", info.larp_dir));
+    }
+    let br = backup_root();
+    let mut c = Copier { root, backup: None, backed_up: 0 };
+    c.tree(&br.join("files"), Path::new(""), true)?;
+    let mut m = BTreeMap::new();
+    m.insert("tag".to_string(), info.tag.clone());
+    write_ini(&installed_file(root), &m)?;
+    let _ = fs::remove_dir_all(&br);
+    Ok(info.tag)
+}
+
+// ------------------------------------------------------------------ Hotwire's own updates
+
+/// Where Hotwire's own releases are published. The repository must be public: Hotwire asks
+/// GitHub without logging in.
+pub const SELF_REPO: &str = "Videoscheat13/Hotwire";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static ORIGINAL_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The path Hotwire was started from. Remembered at startup, because after a self-update the
+/// running file has been renamed.
+pub fn own_exe() -> PathBuf {
+    ORIGINAL_EXE
+        .get_or_init(|| std::env::current_exe().unwrap_or_else(|_| exe_dir().join("Hotwire.exe")))
+        .clone()
+}
+
+fn stem_of(exe: &Path) -> String {
+    exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Hotwire".into())
+}
+
+/// Where the running exe goes during a self-update: `<stem>.old.exe`, or `<stem>.old-2.exe`
+/// and so on when that name is held by an older copy that is still running.
+fn aside_path(exe: &Path) -> PathBuf {
+    let stem = stem_of(exe);
+    for n in 1..100 {
+        let name = if n == 1 { format!("{stem}.old.exe") } else { format!("{stem}.old-{n}.exe") };
+        let p = exe.with_file_name(name);
+        if !p.exists() || fs::remove_file(&p).is_ok() {
+            return p;
+        }
+    }
+    exe.with_file_name(format!("{stem}.old-{}.exe", std::process::id()))
+}
+
+/// Leftovers of earlier self-updates next to `exe`: old copies and an unfinished download.
+fn leftovers(exe: &Path) -> Vec<PathBuf> {
+    let stem = stem_of(exe).to_ascii_lowercase();
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            n == format!("{stem}.new.exe") || (n.starts_with(&format!("{stem}.old")) && n.ends_with(".exe"))
+        })
+        .collect()
+}
+
+/// A build run from cargo's target folder never replaces itself.
+pub fn is_dev_build() -> bool {
+    let p = own_exe().display().to_string().to_ascii_lowercase();
+    p.contains("\\target\\release\\") || p.contains("\\target\\debug\\")
+}
+
+/// Removes the previous exe a self-update left behind (it was still running then).
+pub fn cleanup_old_self() {
+    // Any copy still running stays locked and is tried again next time.
+    for p in leftovers(&own_exe()) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let core = s.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+#[derive(Clone)]
+pub struct SelfUpdate {
+    pub version: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+/// The newest Hotwire release, if it is newer than this one.
+pub fn check_self_update() -> Res<Option<SelfUpdate>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent
+        .get(format!("https://api.github.com/repos/{SELF_REPO}/releases/latest"))
+        .header("User-Agent", UA)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(err)?;
+    match resp.status().as_u16() {
+        200 => {}
+        404 => return Err(format!("no public releases at {SELF_REPO} (is the repository private?)")),
+        s => return Err(format!("GitHub answered {s}")),
+    }
+    let text = resp.body_mut().read_to_string().map_err(err)?;
+    let r: Release = serde_json::from_str(&text).map_err(err)?;
+    let (Some(latest), Some(mine)) = (parse_version(&r.tag_name), parse_version(VERSION)) else {
+        return Err(format!("can't read the version {}", r.tag_name));
+    };
+    if latest <= mine {
+        return Ok(None);
+    }
+    let asset = r
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("Hotwire.exe"))
+        .or_else(|| r.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")))
+        .ok_or_else(|| format!("release {} has no Hotwire.exe", r.tag_name))?;
+    Ok(Some(SelfUpdate {
+        version: r.tag_name.trim_start_matches(['v', 'V']).to_string(),
+        url: asset.browser_download_url.clone(),
+        size: asset.size,
+        sha256: asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(|h| h.to_ascii_uppercase()),
+    }))
+}
+
+/// Puts a downloaded, checked exe in place of the running one: the running file is renamed
+/// (Windows allows that) and the new one takes its name. Takes effect at the next start.
+pub fn swap_in_new_exe(new: &Path) -> Res<()> {
+    swap_files(&own_exe(), new)
+}
+
+fn swap_files(exe: &Path, new: &Path) -> Res<()> {
+    let old = aside_path(exe);
+    fs::rename(exe, &old).map_err(|e| format!("couldn't move the running Hotwire.exe aside: {e}"))?;
+    if let Err(e) = fs::rename(new, exe) {
+        let _ = fs::rename(&old, exe);
+        return Err(format!("couldn't put the new Hotwire.exe in place: {e}"));
+    }
+    Ok(())
+}
+
+/// Downloads the new Hotwire.exe next to the running one, checks it and swaps it in.
+pub fn install_self_update(u: &SelfUpdate, progress: impl FnMut(u64, u64)) -> Res<()> {
+    let new = own_exe().with_file_name(format!("{}.new.exe", stem_of(&own_exe())));
+    let _ = fs::remove_file(&new);
+    download(&u.url, &new, u.size, progress)?;
+    let actual = sha256_file(&new)?;
+    if let Some(expected) = &u.sha256 {
+        if *expected != actual {
+            let _ = fs::remove_file(&new);
+            return Err("the download was damaged (SHA-256 mismatch); nothing was changed".into());
+        }
+    }
+    if fs::metadata(&new).map(|m| m.len()).unwrap_or(0) < 100_000 {
+        let _ = fs::remove_file(&new);
+        return Err("the download is too small to be Hotwire.exe; nothing was changed".into());
+    }
+    swap_in_new_exe(&new)
+}
+
+/// Starts the (new) Hotwire.exe and ends this one.
+pub fn restart_self() -> ! {
+    let _ = Command::new(own_exe()).current_dir(exe_dir()).spawn();
+    std::process::exit(0);
+}
+
+// ------------------------------------------------------------------ saves
+//
+// LARP keeps the game's saves in <Larp>\data\<title id>\saves (and the game's own settings in
+// ...\storage). Extracting a new release into a new folder leaves them behind in the old one.
+
+fn save_backup_root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(exe_dir);
+    base.join("Hotwire").join("save-backups")
+}
+
+pub fn save_backup_root_display() -> String {
+    save_backup_root().display().to_string()
+}
+
+/// data\<title id> folders that hold a saves folder.
+fn title_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(root.join("data")) else { return Vec::new() };
+    rd.flatten().map(|e| e.path()).filter(|p| p.join("saves").is_dir()).collect()
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SaveSummary {
+    pub files: usize,
+    pub newest: Option<SystemTime>,
+    pub dir: Option<PathBuf>,
+}
+
+pub fn saves_summary(root: &Path) -> SaveSummary {
+    let mut s = SaveSummary::default();
+    for t in title_dirs(root) {
+        let mut files = Vec::new();
+        walk_files(&t.join("saves"), &mut files);
+        s.files += files.len();
+        for f in files {
+            if let Ok(m) = fs::metadata(&f).and_then(|m| m.modified()) {
+                if s.newest.is_none_or(|n| m > n) {
+                    s.newest = Some(m);
+                }
+            }
+        }
+        s.dir.get_or_insert(t.join("saves"));
+    }
+    s
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| p.display().to_string().trim_end_matches('\\').to_ascii_lowercase();
+    n(a) == n(b)
+}
+
+/// The other Larp folder with the newest save, if that save is newer than the newest one in `current`.
+pub fn newer_saves_elsewhere(current: &Path) -> Option<(PathBuf, SystemTime)> {
+    let mine = saves_summary(current).newest;
+    find_existing_larp_folders()
+        .into_iter()
+        .filter(|d| !same_dir(d, current))
+        .filter_map(|d| saves_summary(&d).newest.map(|t| (d, t)))
+        .filter(|(_, t)| mine.is_none_or(|m| *t > m))
+        .max_by_key(|(_, t)| *t)
+}
+
+pub fn has_saves(root: &Path) -> bool {
+    !title_dirs(root).is_empty()
+}
+
+/// Copies the saves (and the game's own settings in storage\) of another Larp folder into `to`.
+/// Save files it replaces are backed up first; save slots only `to` has are kept; LARP's
+/// settings.ini (the F10 menu) is left alone. Returns the number of files copied.
+pub fn import_saves(from: &Path, to: &Path) -> Res<usize> {
+    if same_dir(from, to) {
+        return Err("That is the Larp folder Hotwire already uses.".into());
+    }
+    let titles = title_dirs(from);
+    if titles.is_empty() {
+        return Err(format!("There are no saves in {}", from.display()));
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let backup = save_backup_root().join(stamp.to_string());
+    let mut copied = 0;
+    for t in titles {
+        let id = t.file_name().ok_or("bad save folder")?;
+        let dest = to.join("data").join(id);
+        let mut c = Copier { root: &dest, backup: Some(backup.join(id)), backed_up: 0 };
+        for sub in ["saves", "storage"] {
+            let src = t.join(sub);
+            if src.is_dir() {
+                let mut files = Vec::new();
+                walk_files(&src, &mut files);
+                copied += files.len();
+                c.tree(&src, Path::new(sub), true)?;
+            }
+        }
+    }
+    // Keep the 5 newest save backups.
+    if let Ok(rd) = fs::read_dir(save_backup_root()) {
+        let mut all: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        all.sort();
+        while all.len() > 5 {
+            let _ = fs::remove_dir_all(all.remove(0));
+        }
+    }
+    Ok(copied)
+}
+
+pub fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// "just now", "5 min ago", "3 hours ago", "2 days ago".
+pub fn ago(t: SystemTime) -> String {
+    let s = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    let plural = |n: u64, w: &str| format!("{n} {w}{} ago", if n == 1 { "" } else { "s" });
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86399 => plural(s / 3600, "hour"),
+        _ => plural(s / 86400, "day"),
+    }
+}
+
+// ------------------------------------------------------------------ tools
+
+/// The parts of cache\ that the first start builds: the translated shaders and the pipelines.
+const SHADER_DIRS: [&str; 2] = ["shaders", "pipelines"];
+
+pub fn shader_cache_size(root: &Path) -> u64 {
+    let mut files = Vec::new();
+    for d in SHADER_DIRS {
+        walk_files(&root.join("cache").join(d), &mut files);
+    }
+    files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum()
+}
+
+/// Deletes the shader cache; the next start of LARP builds it again. Returns the bytes freed.
+pub fn clear_shader_cache(root: &Path) -> Res<u64> {
+    let size = shader_cache_size(root);
+    for d in SHADER_DIRS {
+        let p = root.join("cache").join(d);
+        if p.exists() {
+            fs::remove_dir_all(&p).map_err(|e| format!("cache\\{d}: {e}"))?;
+        }
+    }
+    Ok(size)
+}
+
+fn settings_backup_root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(exe_dir);
+    base.join("Hotwire").join("settings-backups")
+}
+
+pub fn settings_backup_root_display() -> String {
+    settings_backup_root().display().to_string()
+}
+
+/// Every setting of a LARP settings.ini set to `default` (which leaves the game's own value), with
+/// its comments and sections kept.
+fn defaults_text(s: &str) -> String {
+    let nl = if s.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out: Vec<String> = s
+        .lines()
+        .map(|line| {
+            let t = line.trim_start();
+            match line.split_once('=') {
+                Some((k, _)) if !t.starts_with(';') && !t.starts_with('#') && !t.starts_with('[') => format!("{} = default", k.trim_end()),
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    if s.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join(nl)
+}
+
+/// Puts LARP's own settings (the F10 menu, data\<title id>\settings.ini) back to default, after
+/// copying them to %LOCALAPPDATA%\Hotwire\settings-backups. Returns the number of files reset.
+pub fn reset_larp_settings(root: &Path) -> Res<usize> {
+    let Ok(rd) = fs::read_dir(root.join("data")) else { return Err("There are no LARP settings yet.".into()) };
+    let files: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("settings.ini")).filter(|p| p.is_file()).collect();
+    if files.is_empty() {
+        return Err("There are no LARP settings yet: start the game once first.".into());
+    }
+    let backup = settings_backup_root().join(secs(SystemTime::now()).to_string());
+    for f in &files {
+        let id = f.parent().and_then(Path::file_name).ok_or("bad settings folder")?;
+        fs::create_dir_all(backup.join(id)).map_err(err)?;
+        fs::copy(f, backup.join(id).join("settings.ini")).map_err(err)?;
+    }
+    for f in &files {
+        let s = fs::read_to_string(f).map_err(err)?;
+        fs::write(f, defaults_text(&s)).map_err(err)?;
+    }
+    // Keep the 5 newest settings backups.
+    if let Ok(rd) = fs::read_dir(settings_backup_root()) {
+        let mut all: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        all.sort();
+        while all.len() > 5 {
+            let _ = fs::remove_dir_all(all.remove(0));
+        }
+    }
+    Ok(files.len())
+}
+
+/// The last `n` lines of logs\play.log.
+pub fn play_log_tail(root: &Path, n: usize) -> Option<String> {
+    let s = fs::read(root.join("logs").join("play.log")).ok()?;
+    let s = String::from_utf8_lossy(&s);
+    let lines: Vec<&str> = s.lines().collect();
+    Some(lines[lines.len().saturating_sub(n)..].join("\n"))
+}
+
+/// Windows' version, as "Windows 11 ... (build 26100)".
+pub fn windows_version() -> String {
+    let out = hidden(Command::new("reg").args(["query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"])).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let get = |k: &str| {
+        text.lines().find_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next() == Some(k)).then(|| it.skip(1).collect::<Vec<_>>().join(" "))
+        })
+    };
+    let build: u32 = get("CurrentBuildNumber").and_then(|b| b.parse().ok()).unwrap_or(0);
+    // The registry still says "Windows 10" on Windows 11: builds 22000 and up are 11.
+    let name = if build >= 22000 { "Windows 11".to_string() } else { "Windows 10".to_string() };
+    let edition = get("DisplayVersion").unwrap_or_default();
+    format!("{name} {edition} (build {build})").replace("  ", " ")
+}
+
+// ------------------------------------------------------------------ game folder + options.ini
+
+pub fn game_dir(root: &Path) -> Option<PathBuf> {
+    let s = fs::read_to_string(root.join("game-dir.txt")).ok()?;
+    let line = s.trim_start_matches('\u{feff}').lines().next()?.trim().trim_matches('"').trim_end_matches('\\');
+    let d = PathBuf::from(line);
+    d.join(GAME_EXE).is_file().then_some(d)
+}
+
+pub fn save_game_dir(root: &Path, d: &Path) -> Res<()> {
+    fs::create_dir_all(root).map_err(err)?;
+    fs::write(root.join("game-dir.txt"), format!("{}\r\n", d.display())).map_err(err)
+}
+
+pub fn get_option(root: &Path, key: &str) -> Option<String> {
+    let s = fs::read_to_string(root.join("options.ini")).ok()?;
+    s.lines().find_map(|line| {
+        let t = line.split([';', '#']).next().unwrap_or("");
+        let (k, v) = t.split_once('=')?;
+        (k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty()).then(|| v.trim().to_string())
+    })
+}
+
+/// Changes one `key = value` line in options.ini and keeps everything else, comments included.
+pub fn set_option(root: &Path, key: &str, value: &str) -> Res<()> {
+    let path = root.join("options.ini");
+    let s = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = s.lines().map(str::to_string).collect();
+    let is_key = |l: &String| l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key) && !k.trim_start().starts_with(';'));
+    match lines.iter().position(is_key) {
+        Some(i) => lines[i] = format!("{key} = {value}"),
+        None => lines.push(format!("{key} = {value}")),
+    }
+    fs::write(&path, lines.join("\r\n") + "\r\n").map_err(err)
+}
+
+// ------------------------------------------------------------------ launch
+
+/// Starts the game. Uses the package's own bin\launch.ps1 so it always matches the installed
+/// version; older packages without it get larp.exe started directly.
+/// Returns the running process and the log it writes.
+pub fn start_game(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<(std::process::Child, PathBuf)> {
+    let script = root.join("bin").join("launch.ps1");
+    if script.is_file() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script);
+        if series_s {
+            cmd.arg("-SeriesS");
+        }
+        if intro {
+            cmd.arg("-Intro");
+        }
+        let child = hidden(cmd.current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()))
+            .spawn()
+            .map_err(err)?;
+        return Ok((child, root.join("logs").join("play.log")));
+    }
+
+    let logs = root.join("logs");
+    fs::create_dir_all(&logs).map_err(err)?;
+    let log = logs.join("play.log");
+    let out = fs::File::create(&log).map_err(err)?;
+    let errf = out.try_clone().map_err(err)?;
+    let mut cmd = Command::new(root.join("bin").join("larp.exe"));
+    cmd.arg("run").arg(game.join(GAME_EXE)).arg("--execute");
+    if series_s {
+        cmd.args(["--console", "series-s"]);
+    }
+    if !intro {
+        cmd.args(["--", "-skipToIIS"]);
+    }
+    let fr = get_option(root, "frame_rate").unwrap_or_else(|| "60".into());
+    cmd.env("LARP_CACHE_DIR", root.join("cache"))
+        .env("LARP_DATA_DIR", root.join("data"))
+        .env("LARP_DLSS_PATH", root.join("bin").join("dlss"))
+        .env("LARP_FSR_PATH", root.join("bin").join("fsr"))
+        .env("LARP_FRAME_RATE", fr)
+        .env("LARP_DS_TRIGGERS", "1")
+        .env("LARP_PROMPTS", "auto");
+    let child = hidden(cmd.current_dir(root).stdout(out).stderr(errf)).spawn().map_err(err)?;
+    Ok((child, log))
+}
+
+/// Runs `larp.exe nv-profile --mb <mb>` as administrator (Windows asks). Returns its exit code.
+pub fn nvidia_heap_fix(root: &Path, mb: u32) -> Res<i32> {
+    let exe = root.join("bin").join("larp.exe").display().to_string().replace('\'', "''");
+    let ps = format!(
+        "try {{ $p = Start-Process -FilePath '{exe}' -ArgumentList 'nv-profile','--mb','{mb}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1223 }}"
+    );
+    let st = hidden(Command::new("powershell.exe").args(["-NoProfile", "-Command", &ps])).status().map_err(err)?;
+    Ok(st.code().unwrap_or(-1))
+}
+
+pub fn open_path(p: &Path) {
+    let _ = fs::create_dir_all(p);
+    let _ = Command::new("explorer.exe").arg(p).spawn();
+}
+
+pub fn open_file(p: &Path) {
+    let _ = Command::new("notepad.exe").arg(p).spawn();
+}
+
+pub fn open_url(url: &str) {
+    let _ = Command::new("explorer.exe").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_in_paths() {
+        assert_eq!(version_in_path(Path::new(r"C:\x\larp-v1.2.3-windows-FULL\Larp")).as_deref(), Some("v1.2.3"));
+        assert_eq!(version_in_path(Path::new(r"C:\x\larp-v1.2.3-amd.2-windows-amd-FULL\Larp")).as_deref(), Some("v1.2.3-amd.2"));
+        assert_eq!(version_in_path(Path::new(r"C:\Users\vince\Larp")), None);
+    }
+
+    #[test]
+    fn versions_compare() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
+        assert_eq!(parse_version("v2.0.0-beta.1"), Some((2, 0, 0)));
+        assert!(parse_version("v1.10.0") > parse_version("v1.9.9"));
+        assert_eq!(parse_version("latest"), None);
+    }
+
+    #[test]
+    fn self_swap() {
+        let t = std::env::temp_dir().join(format!("hotwire-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+        let (exe, old, new) = (t.join("Hotwire.exe"), t.join("Hotwire.old.exe"), t.join("Hotwire.new.exe"));
+        fs::write(&exe, "v1").unwrap();
+        fs::write(&old, "stale").unwrap();
+        fs::write(&new, "v2").unwrap();
+        swap_files(&exe, &new).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v2");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "v1");
+        assert!(!new.exists());
+        // A missing new file puts the old exe back.
+        assert!(swap_files(&exe, &t.join("missing.exe")).is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v2");
+        // Hotwire.old.exe can't be removed (here a folder stands in for a copy that is still
+        // running): the running exe goes to Hotwire.old-2.exe instead.
+        assert!(!old.exists());
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("x"), "").unwrap();
+        fs::write(&new, "v3").unwrap();
+        swap_files(&exe, &new).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v3");
+        assert_eq!(fs::read_to_string(t.join("Hotwire.old-2.exe")).unwrap(), "v2");
+        fs::write(&new, "partial").unwrap();
+        let mut left = leftovers(&exe);
+        left.sort();
+        assert_eq!(left, vec![t.join("Hotwire.new.exe"), t.join("Hotwire.old-2.exe"), old.clone()]);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn notes_cleanup() {
+        let n = notes_lines("## LARP `v1` **bold** [link](http://x)\n\n- item\n### Thank you\nnames");
+        assert_eq!(n[0], ("LARP v1 bold link".to_string(), true));
+        assert_eq!(n[2].0, "•  item");
+        assert_eq!(n.len(), 3);
+    }
+
+    #[test]
+    fn channel_match() {
+        assert!(CHANNELS[0].matches("larp-v1.2.3-windows-FULL.zip"));
+        assert!(!CHANNELS[0].matches("larp-v1.2.3-windows-amd-FULL.zip"));
+        assert!(!CHANNELS[0].matches("larp-v1.2.3-windows-UPDATE.zip"));
+        assert!(!channel("nvidia-test").matches("larp-v1.2.6-linux-rc.2-linux-FULL.zip"));
+        assert!(channel("amd").matches("larp-v1.2.3-amd.2-windows-amd-FULL.zip"));
+    }
+
+    fn rel(tag: &str, pre: bool, date: &str, asset: &str) -> Release {
+        Release {
+            tag_name: tag.into(),
+            body: None,
+            draft: false,
+            prerelease: pre,
+            published_at: Some(date.into()),
+            assets: vec![Asset { name: asset.into(), browser_download_url: String::new(), size: 1, digest: None }],
+        }
+    }
+
+    #[test]
+    fn channels_pick_the_right_release() {
+        // The releases page as it was on 2026-12-08, newest first.
+        let list = vec![
+            rel("v1.2.6-rc.2", true, "2026-12-08T16", "larp-v1.2.6-rc.2-windows-FULL.zip"),
+            rel("v1.2.6-linux-rc.2", true, "2026-12-08T15", "larp-v1.2.6-linux-rc.2-linux-FULL.zip"),
+            rel("v1.2.5", true, "2026-12-08T01", "larp-v1.2.5-windows-FULL.zip"),
+            rel("v1.2.4-amd", true, "2026-12-07T17:31:23", "larp-v1.2.4-amd-windows-amd-FULL.zip"),
+            rel("v1.2.4", false, "2026-12-07T17:31:00", "larp-v1.2.4-windows-FULL.zip"),
+            rel("v1.2.3-amd-rc.1", true, "2026-12-07T10", "larp-v1.2.3-amd-rc.1-windows-amd-FULL.zip"),
+            rel("v1.2.1", false, "2026-12-07T01", "larp-v1.2.1-windows-amd-FULL.zip"),
+        ];
+        let pick = |key: &str| find_latest(&list, channel(key)).map(|f| f.release.tag_name);
+        assert_eq!(pick("nvidia").as_deref(), Some("v1.2.4"));
+        assert_eq!(pick("nvidia-test").as_deref(), Some("v1.2.6-rc.2"));
+        assert_eq!(pick("amd").as_deref(), Some("v1.2.4-amd"));
+        assert_eq!(pick("amd-test").as_deref(), Some("v1.2.4-amd"));
+        assert!(list[5].is_test());
+        assert!(!rel("v1.2.3-amd.2", true, "", "").is_test());
+    }
+
+    /// Tests that point LOCALAPPDATA somewhere else take turns.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn import_saves_backs_up_and_merges() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let t = std::env::temp_dir().join(format!("hotwire-saves-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        // SAFETY: tests that touch LOCALAPPDATA hold ENV_LOCK.
+        unsafe { std::env::set_var("LOCALAPPDATA", t.join("lad")) };
+        let old = t.join("old").join("Larp");
+        let new = t.join("new").join("Larp");
+        let w = |p: PathBuf, s: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, s).unwrap();
+        };
+        w(old.join("data/7952987A/saves/slot/SARC0015/0"), "old-folder save");
+        w(old.join("data/7952987A/storage/settings/settings.xml"), "game settings");
+        w(old.join("data/7952987A/settings.ini"), "old F10");
+        w(new.join("data/7952987A/saves/slot/SARC0015/0"), "fresh start");
+        w(new.join("data/7952987A/saves/slot/SARC0016/0"), "only in new");
+        w(new.join("data/7952987A/settings.ini"), "new F10");
+
+        assert!(has_saves(&old) && saves_summary(&old).files == 1);
+        let n = import_saves(&old, &new).unwrap();
+        assert_eq!(n, 2);
+        let r = |p: &str| fs::read_to_string(new.join(p)).unwrap();
+        assert_eq!(r("data/7952987A/saves/slot/SARC0015/0"), "old-folder save");
+        assert_eq!(r("data/7952987A/saves/slot/SARC0016/0"), "only in new");
+        assert_eq!(r("data/7952987A/storage/settings/settings.xml"), "game settings");
+        assert_eq!(r("data/7952987A/settings.ini"), "new F10");
+        let mut backed = Vec::new();
+        walk_files(&save_backup_root(), &mut backed);
+        assert_eq!(backed.len(), 1);
+        assert_eq!(fs::read_to_string(&backed[0]).unwrap(), "fresh start");
+        assert!(import_saves(&new, &new).is_err());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn install_backup_restore() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let t = std::env::temp_dir().join(format!("hotwire-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        // SAFETY: tests that touch LOCALAPPDATA hold ENV_LOCK.
+        unsafe { std::env::set_var("LOCALAPPDATA", t.join("lad")) };
+        let root = t.join("Larp");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("bin/larp.exe"), "OLD").unwrap();
+        fs::write(root.join("options.ini"), "; keep me\nframe_rate = 40\n").unwrap();
+        fs::write(root.join("cache/c.bin"), "user").unwrap();
+
+        // fake package: Larp/bin/larp.exe, options.ini, cache/c.bin, cache/new.bin
+        let zp = t.join("dl").join("p.zip");
+        fs::create_dir_all(zp.parent().unwrap()).unwrap();
+        let mut z = zip::ZipWriter::new(fs::File::create(&zp).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, c) in [("Larp/bin/larp.exe", "NEW"), ("Larp/options.ini", "frame_rate = 60"), ("Larp/cache/c.bin", "pkg"), ("Larp/cache/new.bin", "pkg")] {
+            z.start_file(n, o).unwrap();
+            z.write_all(c.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+
+        let n = install_from_zip(&zp, &root, "vNEW", "X", Some("vOLD")).unwrap();
+        assert_eq!(n, 1, "only larp.exe is replaced, so only it is backed up");
+        assert_eq!(fs::read_to_string(root.join("bin/larp.exe")).unwrap(), "NEW");
+        assert_eq!(fs::read_to_string(root.join("cache/c.bin")).unwrap(), "user");
+        assert_eq!(fs::read_to_string(root.join("cache/new.bin")).unwrap(), "pkg");
+        assert_eq!(get_option(&root, "frame_rate").as_deref(), Some("40"));
+        assert_eq!(installed_tag(&root).as_deref(), Some("vNEW"));
+
+        set_option(&root, "frame_rate", "30").unwrap();
+        let s = fs::read_to_string(root.join("options.ini")).unwrap();
+        assert!(s.contains("; keep me") && s.contains("frame_rate = 30"));
+
+        assert_eq!(restore_backup(&root).unwrap(), "vOLD");
+        assert_eq!(fs::read_to_string(root.join("bin/larp.exe")).unwrap(), "OLD");
+        assert_eq!(installed_tag(&root).as_deref(), Some("vOLD"));
+        assert!(backup_info().is_none());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn repair_puts_back_only_broken_files() {
+        let t = std::env::temp_dir().join(format!("hotwire-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let root = t.join("Larp");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("bin/larp.exe"), "EXE").unwrap();
+        fs::write(root.join("bin/a.dll"), "BROKEN").unwrap(); // damaged
+        // bin/b.dll missing
+        fs::write(root.join("options.ini"), "mine").unwrap();
+        fs::write(root.join("cache/c.bin"), "user").unwrap();
+
+        let zp = t.join("p.zip");
+        let mut z = zip::ZipWriter::new(fs::File::create(&zp).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, c) in [("Larp/bin/larp.exe", "EXE"), ("Larp/bin/a.dll", "AAA"), ("Larp/bin/b.dll", "BBB"), ("Larp/options.ini", "pkg"), ("Larp/cache/c.bin", "pkg")] {
+            z.start_file(n, o).unwrap();
+            z.write_all(c.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+
+        let (checked, mut fixed) = repair_from_zip(&zp, &root, |_, _| {}).unwrap();
+        fixed.sort();
+        assert_eq!(checked, 3, "options.ini and cache are the player's");
+        assert_eq!(fixed, vec![r"bin\a.dll".to_string(), r"bin\b.dll".to_string()]);
+        assert_eq!(fs::read_to_string(root.join("bin/a.dll")).unwrap(), "AAA");
+        assert_eq!(fs::read_to_string(root.join("options.ini")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(root.join("cache/c.bin")).unwrap(), "user");
+        assert!(repair_from_zip(&zp, &root, |_, _| {}).unwrap().1.is_empty());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// Against a real package: HOTWIRE_ZIP=<FULL zip> HOTWIRE_ROOT=<copy of a Larp folder>.
+    #[test]
+    #[ignore]
+    fn repair_real_package() {
+        let zip = PathBuf::from(std::env::var("HOTWIRE_ZIP").unwrap());
+        let root = PathBuf::from(std::env::var("HOTWIRE_ROOT").unwrap());
+        let (checked, fixed) = repair_from_zip(&zip, &root, |_, _| {}).unwrap();
+        println!("checked {checked}, fixed {}: {fixed:?}", fixed.len());
+    }
+
+    #[test]
+    fn settings_reset_keeps_comments() {
+        let s = "; comment = not a key\r\n[picture]\r\nlanguage = de\r\nframe_rate=60\r\n";
+        assert_eq!(defaults_text(s), "; comment = not a key\r\n[picture]\r\nlanguage = default\r\nframe_rate = default\r\n");
+    }
+
+    #[test]
+    fn dll_list_and_cache() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let t = std::env::temp_dir().join(format!("hotwire-dll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let root = t.join("Larp");
+        fs::create_dir_all(root.join("bin/dlss")).unwrap();
+        fs::write(root.join("bin/dlss/NVNGX_DLSS.dll"), "x").unwrap();
+        fs::write(root.join("bin/dlss/extra.dll"), "y").unwrap();
+        let l = dlls(&root, "dlss");
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[0].size, Some(1));
+        assert!(l[1].size.is_none() && l[2].size.is_none());
+        assert_eq!(l[3].name, "extra.dll");
+
+        let pick = t.join("nvngx_dlssg.dll");
+        fs::write(&pick, "fg").unwrap();
+        assert!(add_dll(&root, "dlss", "nvngx_dlssd.dll", &pick).is_err(), "wrong name is refused");
+        add_dll(&root, "dlss", "nvngx_dlssg.dll", &pick).unwrap();
+        assert_eq!(dlls(&root, "dlss")[1].size, Some(2));
+
+        fs::create_dir_all(root.join("cache/shaders/x")).unwrap();
+        fs::create_dir_all(root.join("cache/dstorage")).unwrap();
+        fs::write(root.join("cache/shaders/x/s.bin"), "1234").unwrap();
+        fs::write(root.join("cache/dstorage/d.bin"), "keep").unwrap();
+        assert_eq!(clear_shader_cache(&root).unwrap(), 4);
+        assert!(!root.join("cache/shaders").exists() && root.join("cache/dstorage/d.bin").exists());
+
+        // SAFETY: tests that touch LOCALAPPDATA hold ENV_LOCK.
+        unsafe { std::env::set_var("LOCALAPPDATA", t.join("lad")) };
+        assert!(reset_larp_settings(&root).is_err(), "no settings yet");
+        fs::create_dir_all(root.join("data/7952987A")).unwrap();
+        fs::write(root.join("data/7952987A/settings.ini"), "a = 1\n").unwrap();
+        assert_eq!(reset_larp_settings(&root).unwrap(), 1);
+        assert_eq!(fs::read_to_string(root.join("data/7952987A/settings.ini")).unwrap(), "a = default\n");
+        let backups: Vec<_> = fs::read_dir(t.join("lad/Hotwire/settings-backups")).unwrap().flatten().collect();
+        assert_eq!(fs::read_to_string(backups[0].path().join("7952987A/settings.ini")).unwrap(), "a = 1\n");
+        let _ = fs::remove_dir_all(&t);
+    }
+}

@@ -21,6 +21,6 @@ winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
 .\build.ps1
 ```
 
-`build.ps1` puts MinGW on the PATH, builds the release into `dist\Hotwire.exe` (and copies it to `-Out <path>` if given). Tests: `cargo test --release` (with MinGW on the PATH). `Hotwire.exe --selftest` writes the release lookup, GPU and the Larp folders it finds to `selftest.txt`.
+`build.ps1` puts MinGW on the PATH, builds the release into `dist\Hotwire.exe` (and copies it to `-Out <path>` if given). `build.rs` gives the exe its icon and version with MinGW's `windres`. Tests: `cargo test --release` (with MinGW on the PATH). `Hotwire.exe --selftest` writes the release lookup, GPU and the Larp folders it finds to `selftest.txt`.
 
 HTTPS uses Windows' own TLS (native-tls / SChannel), so nothing is compiled in C.

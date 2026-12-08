@@ -2,6 +2,7 @@
 //! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp).
 
 mod core;
+mod icon;
 
 use crate::core as c;
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
@@ -100,50 +101,9 @@ fn setup_style(ctx: &egui::Context) {
     });
 }
 
-/// Pink circle with a white lightning bolt.
+/// Pink circle with a white lightning bolt (src\icon.rs, also the icon of the exe).
 fn app_icon() -> egui::IconData {
-    let n = 64usize;
-    let bolt: [(f32, f32); 7] = [(146.0, 34.0), (70.0, 142.0), (122.0, 142.0), (104.0, 222.0), (186.0, 108.0), (134.0, 108.0), (158.0, 34.0)];
-    let inside = |x: f32, y: f32| {
-        let mut c = false;
-        let mut j = bolt.len() - 1;
-        for i in 0..bolt.len() {
-            let (xi, yi) = bolt[i];
-            let (xj, yj) = bolt[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                c = !c;
-            }
-            j = i;
-        }
-        c
-    };
-    let mut rgba = vec![0u8; n * n * 4];
-    for py in 0..n {
-        for px in 0..n {
-            // 4x4 supersampling, in the 256-unit space the bolt is drawn in.
-            let (mut circle, mut white) = (0u32, 0u32);
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let x = (px as f32 + (sx as f32 + 0.5) / 4.0) * 256.0 / n as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / 4.0) * 256.0 / n as f32;
-                    if (x - 128.0).powi(2) + (y - 128.0).powi(2) <= 120.0f32.powi(2) {
-                        circle += 1;
-                        if inside(x, y) {
-                            white += 1;
-                        }
-                    }
-                }
-            }
-            let i = (py * n + px) * 4;
-            let t = white as f32 / circle.max(1) as f32;
-            let mix = |a: u8, b: u8| (a as f32 * (1.0 - t) + b as f32 * t) as u8;
-            rgba[i] = mix(ACCENT.r(), 255);
-            rgba[i + 1] = mix(ACCENT.g(), 255);
-            rgba[i + 2] = mix(ACCENT.b(), 255);
-            rgba[i + 3] = (circle * 255 / 16) as u8;
-        }
-    }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+    egui::IconData { rgba: icon::icon_rgba(64), width: 64, height: 64 }
 }
 
 // ------------------------------------------------------------------ shared state (UI <-> worker threads)

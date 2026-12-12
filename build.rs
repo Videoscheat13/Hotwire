@@ -102,7 +102,7 @@ END
         .args(["--input", "hotwire.rc", "--output-format=coff", "--output"])
         .arg(&obj)
         .status()
-        .expect("windres (from MinGW-w64) was not found: put MinGW's bin folder on the PATH");
+        .expect("windres (from MinGW-w64) was not found: put MinGW's bin folder on the PATH, as build.ps1 does");
     assert!(status.success(), "windres failed");
     println!("cargo:rustc-link-arg-bins={}", obj.display());
 }

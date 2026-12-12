@@ -74,15 +74,15 @@ Hotwire keeps its settings, downloads and backups in `%LOCALAPPDATA%\Hotwire`, s
 
 GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) runs the tests and builds `Hotwire.exe` on every push and pull request; the exe is in each run's artifacts. To release, raise `version` in `Cargo.toml` and push to `main`: the workflow creates the release `vX.Y.Z` with `Hotwire.exe` attached, and every Hotwire updates to it. Run the workflow by hand (**Actions → Build → Run workflow**) to give the release notes.
 
-To build locally you need Rust (rustup, `x86_64-pc-windows-gnu`) and MinGW-w64, with MinGW's `bin` folder on the PATH:
+To build locally you need Rust (rustup, `x86_64-pc-windows-gnu`) and MinGW-w64:
 
 ```powershell
 winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
 ```
 ```powershell
-cargo build --release
+.\build.ps1
 ```
 
-`build.rs` gives the exe its icon and version with MinGW's `windres`. Tests: `cargo test --release`. `Hotwire.exe --selftest` writes the release lookup (every runner), the Portwatch ranking, GPU and the folders it finds to `selftest.txt`.
+`build.ps1` puts MinGW on the PATH, builds the release into `dist\Hotwire.exe` (and copies it to `-Out <path>` if given). `release.ps1 -Notes "What changed"` still releases from your own machine; the workflow then sees the version is released and skips it. `build.rs` gives the exe its icon and version with MinGW's `windres`. Tests: `cargo test --release` (with MinGW on the PATH). `Hotwire.exe --selftest` writes the release lookup (every runner), the Portwatch ranking, GPU and the folders it finds to `selftest.txt`.
 
 Written in Rust with [egui](https://github.com/emilk/egui). HTTPS uses Windows' own TLS (native-tls / SChannel), so nothing is compiled in C.

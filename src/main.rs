@@ -1693,8 +1693,7 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.add_space(20.0);
         ui.label(RichText::new("Hotwire").font(black(28.0)).color(ACCENT));
-        ui.label(RichText::new(format!("for {}", ln())).size(14.0).color(DIM));
-        ui.add_space(18.0);
+        ui.add_space(22.0);
         let groups: [(&str, &[(Page, &str, &str)]); 3] = [
             ("PLAY", &[(Page::Home, "🏠", "Home"), (Page::Runners, "🚀", "Runners")]),
             ("NEWS", &[(Page::Notes, "📰", "Release notes"), (Page::Status, "📊", "Port status")]),

@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
-//! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp).
+//! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp) and VODKA
+//! (https://github.com/skuza-oss/vodka).
 
 mod core;
 mod icon;
+mod runtimes;
 
 use crate::core as c;
+use crate::runtimes as rt;
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -254,8 +257,15 @@ struct Info {
     fps: String,
     dlls_dlss: Vec<c::Dll>,
     dlls_fsr: Vec<c::Dll>,
+    /// VODKA: how many of its runtime packages are there.
+    runtimes: usize,
     backup: Option<(String, String)>,
     saves: c::SaveSummary,
+}
+
+/// The chosen layer's name: "LARP" or "VODKA".
+fn ln() -> &'static str {
+    c::layer().name()
 }
 
 struct App {
@@ -311,6 +321,7 @@ impl App {
             fps: c::get_option(&root, "frame_rate").unwrap_or_else(|| "60".into()),
             dlls_dlss: c::dlls(&root, "dlss"),
             dlls_fsr: c::dlls(&root, "fsr"),
+            runtimes: rt::present_count(&root),
             backup: c::backup_info().map(|b| (b.tag, b.replaced_by)),
             saves: c::saves_summary(&root),
         };
@@ -324,14 +335,15 @@ impl App {
 
     // ---------- first start: offer an existing Larp folder
     fn first_run(&mut self) {
-        if self.settings.larp_dir.is_none() {
+        if self.settings.dir().is_none() {
             let mut chosen = None;
             for d in c::find_existing_larp_folders() {
                 let r = rfd::MessageDialog::new()
                     .set_title("Hotwire")
                     .set_level(rfd::MessageLevel::Info)
                     .set_description(format!(
-                        "Found a LARP folder:\n\n{}\n\nUse it? Your game folder, settings and shader cache in it are kept, and updates go into it.",
+                        "Found a {} folder:\n\n{}\n\nUse it? Your game folder, settings and shader cache in it are kept, and updates go into it.",
+                        ln(),
                         d.display()
                     ))
                     .set_buttons(rfd::MessageButtons::YesNoCancel)
@@ -345,10 +357,75 @@ impl App {
                     _ => break,
                 }
             }
-            self.settings.larp_dir = Some(chosen.unwrap_or_else(c::default_root));
+            self.settings.set_dir(chosen.unwrap_or_else(c::default_root));
             self.settings.save();
         }
         self.refresh_info();
+    }
+
+    /// Switches between LARP and VODKA. Each keeps its own folder; the first time VODKA is
+    /// picked, Hotwire offers a VODKA folder it finds or asks where to install it.
+    fn switch_layer(&mut self, ctx: &egui::Context, to: c::Layer) {
+        if self.busy() || to == self.settings.layer() {
+            return;
+        }
+        let amd_only = self.shared.lock().unwrap().gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        if to == c::Layer::Vodka && amd_only {
+            let r = rfd::MessageDialog::new()
+                .set_title("Hotwire")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description("VODKA supports NVIDIA RTX cards only, and this PC has an AMD card: VODKA says AMD cards often crash.\n\nSwitch to VODKA anyway?")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if r != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
+        let before = self.settings.layer.clone();
+        self.settings.layer = to.key().into();
+        c::set_layer(to);
+        if self.settings.dir().is_none() {
+            let found = c::find_existing_larp_folders();
+            let mut chosen = None;
+            for d in found {
+                let r = rfd::MessageDialog::new()
+                    .set_title("Hotwire")
+                    .set_description(format!("Found a {} folder:\n\n{}\n\nUse it?", to.name(), d.display()))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if r == rfd::MessageDialogResult::Yes {
+                    chosen = Some(d);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                chosen = rfd::FileDialog::new()
+                    .set_title(format!("Choose a folder to install {} into (an empty one, outside the game folder)", to.name()))
+                    .pick_folder();
+            }
+            match chosen {
+                Some(d) => self.settings.set_dir(d),
+                None => {
+                    self.settings.layer = before;
+                    c::set_layer(self.settings.layer());
+                    return;
+                }
+            }
+        }
+        self.settings.save();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.notes = None;
+            s.larp = LarpState::Unknown;
+            s.checked = false;
+        }
+        self.refresh_info();
+        set_status(&self.shared, ctx, format!("Switched to {}.", to.name()), Tone::Dim);
+        if self.settings.auto_update || !self.info.have {
+            self.start_update(ctx, false);
+        } else {
+            self.load_notes(ctx);
+        }
     }
 
     // ---------- update
@@ -424,40 +501,55 @@ impl App {
                 None => return,
             },
         };
+        if c::layer() == c::Layer::Vodka {
+            self.play_vodka(ctx, root, game);
+            return;
+        }
         match c::start_game(&root, &game, self.settings.console == "series-s", self.settings.intro) {
             Err(e) => set_status(&self.shared, ctx, format!("Couldn't start LARP: {e}"), Tone::Bad),
-            Ok((mut child, log)) => {
-                self.shared.lock().unwrap().running = true;
-                set_status(&self.shared, ctx, "LARP is running.  F10 settings · F9 overlay · Alt+Enter fullscreen", Tone::Fg);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                let sh = self.shared.clone();
-                let ctx = ctx.clone();
-                thread::spawn(move || {
-                    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                    {
-                        let mut s = sh.lock().unwrap();
-                        s.running = false;
-                        s.refresh = true;
-                        if code != 0 {
-                            s.popup = Some((format!("LARP stopped with code {code}."), Some(log).filter(|l| l.is_file())));
-                        }
-                    }
-                    if code == 0 {
-                        set_status(&sh, &ctx, "LARP closed.", Tone::Dim);
-                    } else {
-                        set_status(&sh, &ctx, format!("LARP stopped with code {code}."), Tone::Bad);
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                });
+            Ok((child, log)) => {
+                let (sh, ctx) = (self.shared.clone(), ctx.clone());
+                thread::spawn(move || watch_game(&sh, &ctx, child, log));
             }
         }
+    }
+
+    /// VODKA: puts in missing runtimes, registers VODKA's NVIDIA driver profile (Windows asks for
+    /// administrator permission once if it needs it), then starts the game. On a worker thread.
+    fn play_vodka(&mut self, ctx: &egui::Context, root: PathBuf, game: PathBuf) {
+        self.shared.lock().unwrap().busy = true;
+        let sh = self.shared.clone();
+        let ctx = ctx.clone();
+        let (series_s, intro) = (self.settings.console == "series-s", self.settings.intro);
+        let nvidia = self.shared.lock().unwrap().gpu.as_ref().is_some_and(|g| g.nvidia);
+        thread::spawn(move || {
+            let started = (|| -> c::Res<(std::process::Child, PathBuf)> {
+                install_missing_runtimes(&sh, &ctx, &root)?;
+                if nvidia {
+                    set_status(&sh, &ctx, "Checking VODKA's NVIDIA driver profile...", Tone::Fg);
+                    if c::vodka_nvprofile(&root) == Ok(2) {
+                        set_status(&sh, &ctx, "VODKA's NVIDIA driver profile needs administrator permission once: Windows asks...", Tone::Fg);
+                        let _ = c::nvidia_heap_fix(&root, 0);
+                    }
+                }
+                c::start_game(&root, &game, series_s, intro)
+            })();
+            {
+                let mut s = sh.lock().unwrap();
+                s.busy = false;
+                s.progress = None;
+            }
+            match started {
+                Err(e) => set_status(&sh, &ctx, format!("Couldn't start VODKA: {e}"), Tone::Bad),
+                Ok((child, log)) => watch_game(&sh, &ctx, child, log),
+            }
+        });
     }
 
     fn pick_game_dir(&mut self) -> Option<PathBuf> {
         let root = self.root();
         if !c::is_larp_folder(&root) {
-            set_status(&self.shared, &egui::Context::default(), "Install LARP or choose the Larp folder first.", Tone::Warn);
+            set_status(&self.shared, &egui::Context::default(), format!("Install {0} or choose the {0} folder first.", ln()), Tone::Warn);
             return None;
         }
         loop {
@@ -484,19 +576,19 @@ impl App {
         if self.busy() {
             return;
         }
-        let mut dlg = rfd::FileDialog::new().set_title("Choose your Larp folder (with bin\\larp.exe), or an empty folder to install into");
+        let mut dlg = rfd::FileDialog::new().set_title(format!("Choose your {} folder (with {}), or an empty folder to install into", ln(), c::layer().exe_rel()));
         let cur = self.root();
         if cur.is_dir() {
             dlg = dlg.set_directory(&cur);
         }
         let Some(mut d) = dlg.pick_folder() else { return };
-        if !c::is_larp_folder(&d) && c::is_larp_folder(&d.join("Larp")) {
-            d = d.join("Larp");
+        if !c::is_larp_folder(&d) && c::is_larp_folder(&d.join(c::layer().folder())) {
+            d = d.join(c::layer().folder());
         }
         if !c::is_larp_folder(&d) {
             let r = rfd::MessageDialog::new()
                 .set_title("Hotwire")
-                .set_description(format!("There is no LARP in:\n{}\n\nInstall LARP into this folder?", d.display()))
+                .set_description(format!("There is no {0} in:\n{1}\n\nInstall {0} into this folder?", ln(), d.display()))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if r != rfd::MessageDialogResult::Yes {
@@ -562,14 +654,14 @@ impl App {
             return;
         }
         let mine = match self.info.saves.newest {
-            Some(t) => format!("The Larp folder Hotwire uses has an older save, from {}.", c::ago(t)),
-            None => "The Larp folder Hotwire uses has no saves yet.".into(),
+            Some(t) => format!("The folder Hotwire uses has an older save, from {}.", c::ago(t)),
+            None => "The folder Hotwire uses has no saves yet.".into(),
         };
         let r = rfd::MessageDialog::new()
             .set_title("Hotwire: your saves")
             .set_level(rfd::MessageLevel::Info)
             .set_description(format!(
-                "Found a newer save in another Larp folder:\n\n{}\nLast saved {}.\n\n{mine}\n\nCopy that save into the Larp folder Hotwire uses?\nSave files it replaces are backed up first, and your F10 settings are kept.",
+                "Found a newer save in another LARP or VODKA folder:\n\n{}\nLast saved {}.\n\n{mine}\n\nCopy that save into the folder Hotwire uses?\nSave files it replaces are backed up first, and your F10 settings are kept.",
                 from.display(),
                 c::ago(when)
             ))
@@ -585,7 +677,7 @@ impl App {
 
     fn import_saves_from(&mut self, ctx: &egui::Context, from: &std::path::Path) {
         if self.shared.lock().unwrap().running {
-            set_status(&self.shared, ctx, "Close LARP before copying saves.", Tone::Warn);
+            set_status(&self.shared, ctx, format!("Close {} before copying saves.", ln()), Tone::Warn);
             return;
         }
         match c::import_saves(from, &self.root()) {
@@ -599,7 +691,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let Some(mut d) = rfd::FileDialog::new().set_title("Choose the old Larp folder that has your saves").pick_folder() else { return };
+        let Some(mut d) = rfd::FileDialog::new().set_title("Choose the old LARP or VODKA folder that has your saves").pick_folder() else { return };
         if !c::has_saves(&d) && c::has_saves(&d.join("Larp")) {
             d = d.join("Larp");
         }
@@ -607,7 +699,7 @@ impl App {
             rfd::MessageDialog::new()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
-                .set_description(format!("There are no LARP saves in:\n{}\n\nPick a Larp folder (the one with bin and data in it).", d.display()))
+                .set_description(format!("There are no saves in:\n{}\n\nPick a LARP or VODKA folder (the one with data in it).", d.display()))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
             return;
@@ -617,7 +709,7 @@ impl App {
         let r = rfd::MessageDialog::new()
             .set_title("Hotwire: your saves")
             .set_description(format!(
-                "Copy the saves from:\n{}\n(last saved {when})\n\ninto the Larp folder Hotwire uses? Save files it replaces are backed up first.",
+                "Copy the saves from:\n{}\n(last saved {when})\n\ninto the folder Hotwire uses? Save files it replaces are backed up first.",
                 d.display()
             ))
             .set_buttons(rfd::MessageButtons::YesNo)
@@ -667,21 +759,27 @@ impl App {
     }
 
     fn nvidia_fix(&mut self, ctx: &egui::Context) {
-        let r = rfd::MessageDialog::new()
-            .set_title("NVIDIA shader heap fix")
-            .set_description("Does your NVIDIA card have 12 GB of video memory (VRAM) or more?\n\nYes = 12 GB or more\nNo = 8 to 10 GB")
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show();
-        let mb = match r {
-            rfd::MessageDialogResult::Yes => 2048,
-            rfd::MessageDialogResult::No => 1024,
-            _ => return,
+        let mb = if c::layer() == c::Layer::Vodka {
+            // vodka.exe nvprofile picks the size itself.
+            0
+        } else {
+            let r = rfd::MessageDialog::new()
+                .set_title("NVIDIA shader heap fix")
+                .set_description("Does your NVIDIA card have 12 GB of video memory (VRAM) or more?\n\nYes = 12 GB or more\nNo = 8 to 10 GB")
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            match r {
+                rfd::MessageDialogResult::Yes => 2048,
+                rfd::MessageDialogResult::No => 1024,
+                _ => return,
+            }
         };
         let sh = self.shared.clone();
         let ctx = ctx.clone();
         let root = self.root();
         set_status(&sh, &ctx, "Windows asks for administrator permission...", Tone::Fg);
         thread::spawn(move || match c::nvidia_heap_fix(&root, mb) {
+            Ok(0 | 3) if mb == 0 => set_status(&sh, &ctx, "✓  VODKA's NVIDIA driver profile is set.", Tone::Good),
             Ok(0) => set_status(&sh, &ctx, format!("✓  NVIDIA shader heap set to {mb} MiB."), Tone::Good),
             Ok(1223) => set_status(&sh, &ctx, "NVIDIA fix cancelled (it needs administrator permission).", Tone::Warn),
             Ok(code) => set_status(&sh, &ctx, format!("NVIDIA fix failed (code {code})."), Tone::Bad),
@@ -697,9 +795,10 @@ impl App {
         let r = rfd::MessageDialog::new()
             .set_title("Clear shader cache")
             .set_level(rfd::MessageLevel::Warning)
-            .set_description(
-                "Delete LARP's shader cache (cache\\shaders and cache\\pipelines)?\n\nThe next start builds it again: that takes several minutes, and 30-60 minutes on slower PCs. Your saves and settings are kept.\n\nDo this when the game shows broken graphics or crashes after a driver or LARP update.",
-            )
+            .set_description(format!(
+                "Delete {0}'s shader cache (cache\\shaders and cache\\pipelines)?\n\nThe next start builds it again: that takes several minutes, and 30-60 minutes on slower PCs. Your saves and settings are kept.\n\nDo this when the game shows broken graphics or crashes after a driver or {0} update.",
+                ln()
+            ))
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show();
         if r != rfd::MessageDialogResult::Ok {
@@ -726,10 +825,11 @@ impl App {
             return;
         }
         let r = rfd::MessageDialog::new()
-            .set_title("Reset LARP settings")
+            .set_title(format!("Reset {} settings", ln()))
             .set_description(format!(
-                "Put LARP's settings (the F10 menu) back to default?\n\nYour current settings are copied to {} first. Saves and options.ini aren't touched.",
-                c::settings_backup_root_display()
+                "Put {name}'s settings (the F10 menu) back to default?\n\nYour current settings are copied to {} first. Saves and options.ini aren't touched.",
+                c::settings_backup_root_display(),
+                name = ln()
             ))
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show();
@@ -738,20 +838,21 @@ impl App {
         }
         self.show_settings = false;
         match c::reset_larp_settings(&self.root()) {
-            Ok(_) => set_status(&self.shared, ctx, "✓  LARP settings reset to default. The old ones are in settings-backups.", Tone::Good),
+            Ok(_) => set_status(&self.shared, ctx, format!("✓  {} settings reset to default. The old ones are in settings-backups.", ln()), Tone::Good),
             Err(e) => set_status(&self.shared, ctx, format!("Couldn't reset the settings: {e}"), Tone::Warn),
         }
     }
 
     fn repair(&mut self, ctx: &egui::Context) {
         let Some(tag) = self.info.tag.clone() else { return };
+        let name = ln();
         if self.busy() {
             return;
         }
         let r = rfd::MessageDialog::new()
-            .set_title("Repair LARP files")
+            .set_title(format!("Repair {} files", ln()))
             .set_description(format!(
-                "Download LARP {tag} again and put back every file that is missing or damaged?\n\nThe rest stays as it is. Your shader cache, saves and settings aren't touched."
+                "Download {name} {tag} again and put back every file that is missing or damaged?\n\nThe rest stays as it is. Your shader cache, saves and settings aren't touched."
             ))
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show();
@@ -790,15 +891,25 @@ impl App {
         };
         let mut lines = vec![
             format!("Hotwire {}", c::VERSION),
-            format!("LARP {}  ·  {}", self.info.tag.as_deref().unwrap_or("not installed"), c::channel(&self.settings.channel).label),
+            format!("{} {}  ·  {}", ln(), self.info.tag.as_deref().unwrap_or("not installed"), c::channel(&self.settings.channel).label),
             format!("Play as: {console}  ·  {} fps  ·  intro {}", self.info.fps, if self.settings.intro { "on" } else { "off" }),
             format!("GPU: {}  ·  driver {}", gpu.name, gpu.driver),
             c::windows_version(),
-            dll_line("DLSS", &self.info.dlls_dlss),
-            dll_line("FSR", &self.info.dlls_fsr),
-            format!("Game folder: {}", if self.info.game.is_some() { "found" } else { "not set" }),
-            String::new(),
         ];
+        if c::layer() == c::Layer::Vodka {
+            let missing: Vec<&str> = rt::missing(&root).iter().map(|p| p.title).collect();
+            lines.push(format!(
+                "Runtimes: {} of {}{}",
+                self.info.runtimes,
+                rt::PACKAGES.len(),
+                if missing.is_empty() { String::new() } else { format!("  (missing: {})", missing.join(", ")) }
+            ));
+        } else {
+            lines.push(dll_line("DLSS", &self.info.dlls_dlss));
+            lines.push(dll_line("FSR", &self.info.dlls_fsr));
+        }
+        lines.push(format!("Game folder: {}", if self.info.game.is_some() { "found" } else { "not set" }));
+        lines.push(String::new());
         match c::play_log_tail(&root, 40) {
             Some(t) => {
                 lines.push("Last lines of logs\\play.log:".into());
@@ -824,13 +935,13 @@ impl App {
         let amd = gpu.is_some_and(|g| g.amd && !g.nvidia);
         let (kind, name) = if amd { ("fsr", "FSR") } else { ("dlss", "DLSS") };
         let list = if amd { self.info.dlls_fsr.clone() } else { self.info.dlls_dlss.clone() };
-        let dir = self.root().join("bin").join(kind);
+        let dir = c::layer().dll_dir(&self.root(), kind);
         let mut add: Option<String> = None;
         let mut close = false;
         let m = egui::Modal::new(egui::Id::unique("dlls")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.label(RichText::new(format!("{name} DLLs")).font(semi(19.0)));
-            ui.label(RichText::new(format!("LARP loads these from Larp\\bin\\{kind}.")).color(DIM));
+            ui.label(RichText::new(format!("{} loads these from {}.", ln(), dir.display())).color(DIM));
             ui.add_space(10.0);
             for d in &list {
                 ui.horizontal(|ui| {
@@ -887,12 +998,82 @@ impl App {
         }
     }
 
+    /// VODKA's runtime packages, which are there, and a button that installs the missing ones.
+    fn runtimes_window(&mut self, ctx: &egui::Context) {
+        let root = self.root();
+        let busy = self.busy();
+        let mut install = false;
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::unique("runtimes")).show(ctx, |ui| {
+            ui.set_width(600.0);
+            ui.label(RichText::new("VODKA runtimes").font(semi(19.0)));
+            ui.label(RichText::new("VODKA loads these from its folder. Hotwire downloads them from their official sources and checks each file's SHA-256.").color(DIM));
+            ui.add_space(10.0);
+            for p in rt::PACKAGES {
+                let there = rt::present(&root, p);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 36.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, if there { GOOD } else { WARN });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(p.title).font(semi(14.0)));
+                        ui.label(RichText::new(p.detail).size(13.0).color(DIM));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if there {
+                            ui.label(RichText::new("✓  Installed").color(GOOD));
+                        } else {
+                            ui.label(RichText::new("Missing").color(WARN));
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Repair VODKA files (Settings → Tools) checks every runtime file and downloads damaged ones again.")
+                    .size(13.0)
+                    .color(DIM),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let missing = rt::missing(&root).len();
+                if missing > 0 && ui.add_enabled(!busy && self.info.have, egui::Button::new(format!("Install {missing} missing"))).clicked() {
+                    install = true;
+                }
+                if ui.button("Open folder").clicked() {
+                    c::open_path(&root);
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || m.should_close() {
+            self.show_dlls = false;
+        }
+        if install {
+            self.show_dlls = false;
+            self.shared.lock().unwrap().busy = true;
+            let (sh, ctx, root) = (self.shared.clone(), ctx.clone(), root);
+            thread::spawn(move || {
+                match install_missing_runtimes(&sh, &ctx, &root) {
+                    Ok(n) => set_status(&sh, &ctx, format!("✓  Installed {n} VODKA runtime package{}", if n == 1 { "" } else { "s" }), Tone::Good),
+                    Err(e) => set_status(&sh, &ctx, format!("Couldn't install a runtime: {e}"), Tone::Bad),
+                }
+                let mut s = sh.lock().unwrap();
+                s.busy = false;
+                s.progress = None;
+                s.refresh = true;
+            });
+        }
+    }
+
     // ---------- UI pieces
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Hotwire").font(black(26.0)).color(ACCENT));
             ui.add_space(2.0);
-            ui.label(RichText::new("for LARP").font(FontId::proportional(14.0)).color(DIM));
+            ui.label(RichText::new(format!("for {}", ln())).font(FontId::proportional(14.0)).color(DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let gear = if self.show_settings { "✕" } else { "⚙" };
                 let b = egui::Button::new(RichText::new(gear).size(19.0)).min_size(Vec2::splat(44.0)).corner_radius(10);
@@ -930,7 +1111,7 @@ impl App {
                         badge(ui, &format!("Downloading {v}… {:.0}%", p * 100.0), Badge::Wait);
                     }
                     SelfState::Installed(v) => {
-                        let tip = if running { "Close LARP first, then click to restart Hotwire" } else { "The new version is installed: click to restart Hotwire" };
+                        let tip = if running { format!("Close {} first, then click to restart Hotwire", ln()) } else { "The new version is installed: click to restart Hotwire".to_string() };
                         let r = badge(ui, &format!("Restart to use {v}"), Badge::New).on_hover_text(tip);
                         if r.clicked() && !running {
                             c::restart_self();
@@ -955,25 +1136,25 @@ impl App {
         let mut install_now = false;
         ui.horizontal(|ui| {
             let v = match &self.info.tag {
-                Some(t) => format!("LARP {t}"),
-                None if self.info.have => "LARP (version unknown)".into(),
-                None => "LARP not installed".into(),
+                Some(t) => format!("{} {t}", ln()),
+                None if self.info.have => format!("{} (version unknown)", ln()),
+                None => format!("{} not installed", ln()),
             };
             ui.label(RichText::new(v).font(semi(24.0)));
             ui.add_space(2.0);
             match &larp {
                 LarpState::Checking => {
-                    badge(ui, "Checking…", Badge::Wait).on_hover_text("Checking GitHub for a new LARP version");
+                    badge(ui, "Checking…", Badge::Wait).on_hover_text(format!("Checking GitHub for a new {} version", ln()));
                 }
                 LarpState::Updating => {
                     let pct = progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
                     badge(ui, &format!("Updating…{pct}"), Badge::Wait);
                 }
                 LarpState::UpToDate if self.info.have => {
-                    badge(ui, "✓  Up to date", Badge::Ok).on_hover_text("This is the newest LARP for your build");
+                    badge(ui, "✓  Up to date", Badge::Ok).on_hover_text(format!("This is the newest {} for your build", ln()));
                 }
                 LarpState::Available(t) => {
-                    let r = badge(ui, &format!("{t} available  ·  Update"), Badge::New).on_hover_text(format!("LARP {t} is out: click to install it"));
+                    let r = badge(ui, &format!("{t} available  ·  Update"), Badge::New).on_hover_text(format!("{} {t} is out: click to install it", ln()));
                     install_now = r.clicked() && !busy && !running;
                 }
                 LarpState::Failed => {
@@ -987,11 +1168,11 @@ impl App {
         }
         if !busy {
             let warn = if !self.info.have {
-                "No LARP yet. Press Install, or choose your existing Larp folder in Settings (⚙)."
+                format!("No {0} yet. Press Install, or choose your existing {0} folder in Settings (⚙).", ln())
             } else if self.info.game.is_none() {
-                "Choose the game folder (Game → Change...) before playing."
+                "Choose the game folder (Game → Change...) before playing.".to_string()
             } else {
-                ""
+                String::new()
             };
             if !warn.is_empty() {
                 ui.label(RichText::new(warn).color(WARN));
@@ -1079,17 +1260,24 @@ impl App {
             let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
             sys_row(ui, "Game folder", if self.info.game.is_some() { "found" } else { "not set" }, self.info.game.is_some(), true);
             let tag = self.info.tag.clone().unwrap_or_else(|| if self.info.have { "unknown".into() } else { "not installed".into() });
-            sys_row(ui, "LARP", &tag, self.info.tag.is_some(), true);
-            let (name, list) = if amd_only { ("FSR", &self.info.dlls_fsr) } else { ("DLSS", &self.info.dlls_dlss) };
-            let want = c::dll_names(if amd_only { "fsr" } else { "dlss" }).len();
-            let found = list.iter().take(want).filter(|d| d.size.is_some()).count();
-            let text = if found == want { format!("{found} DLLs  ›") } else { format!("{found} of {want} DLLs  ›") };
-            let row = sys_row(ui, name, &text, found == want, true);
+            sys_row(ui, ln(), &tag, self.info.tag.is_some(), true);
+            let (name, text, ok, tip) = if c::layer() == c::Layer::Vodka {
+                let (found, want) = (self.info.runtimes, rt::PACKAGES.len());
+                let text = if found == want { format!("{found} installed  ›") } else { format!("{found} of {want}  ›") };
+                ("Runtimes", text, found == want, "See VODKA's runtimes: DLSS, Direct3D 12, Streamline and more".to_string())
+            } else {
+                let (name, list) = if amd_only { ("FSR", &self.info.dlls_fsr) } else { ("DLSS", &self.info.dlls_dlss) };
+                let want = c::dll_names(if amd_only { "fsr" } else { "dlss" }).len();
+                let found = list.iter().take(want).filter(|d| d.size.is_some()).count();
+                let text = if found == want { format!("{found} DLLs  ›") } else { format!("{found} of {want} DLLs  ›") };
+                (name, text, found == want, format!("See which {name} DLLs you have"))
+            };
+            let row = sys_row(ui, name, &text, ok, true);
             let r = ui.interact(row, ui.scope_id().with("dllrow"), egui::Sense::click());
             if r.hovered() {
                 ui.painter().rect_filled(row.expand(2.0), 6.0, Color32::from_white_alpha(8));
             }
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("See which {name} DLLs you have")).clicked() {
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                 self.show_dlls = true;
             }
             let gtext = gpu.as_ref().map(|g| if g.driver.is_empty() { g.name.clone() } else { format!("{} · {}", g.name, g.driver) }).unwrap_or_else(|| "checking...".into());
@@ -1162,12 +1350,30 @@ impl App {
             ui.label(RichText::new("Settings").font(semi(26.0)));
             ui.add_space(10.0);
 
-            card(ui, "Larp folder", |ui| {
+            card(ui, "Layer", |ui| {
+                let cur = self.settings.layer();
+                let mut pick = cur;
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.radio_value(&mut pick, c::Layer::Larp, "LARP  (LarpCity: NVIDIA, AMD and test builds)");
+                    ui.radio_value(&mut pick, c::Layer::Vodka, "VODKA  (skuza's fork of LARP: NVIDIA RTX only)");
+                });
+                ui.label(
+                    RichText::new("Each keeps its own folder, saves and settings. Hotwire installs, updates and starts the one you pick.")
+                        .size(13.0)
+                        .color(DIM),
+                );
+                if pick != cur {
+                    self.switch_layer(&ctx, pick);
+                }
+            });
+            ui.add_space(12.0);
+
+            card(ui, &format!("{} folder", ln()), |ui| {
                 ui.label(RichText::new(self.root().display().to_string()).font(mono(13.0)));
                 let info = if self.info.have {
-                    format!("LARP {} is in this folder.", self.info.tag.clone().unwrap_or_else(|| "(version unknown)".into()))
+                    format!("{} {} is in this folder.", ln(), self.info.tag.clone().unwrap_or_else(|| "(version unknown)".into()))
                 } else {
-                    "No LARP here yet: it will be installed into this folder.".into()
+                    format!("No {} here yet: it will be installed into this folder.", ln())
                 };
                 ui.label(RichText::new(info).size(13.0).color(DIM));
                 ui.horizontal(|ui| {
@@ -1184,7 +1390,7 @@ impl App {
             card(ui, "Game", |ui| {
                 let g = self.info.game.as_ref().map(|g| g.join(c::GAME_EXE).display().to_string()).unwrap_or_else(|| "not set".into());
                 ui.label(RichText::new(g).font(mono(13.0)));
-                ui.label(RichText::new("Saved as the game's folder in game-dir.txt, in the Larp folder. Use the folder of the Xbox Series game.").size(13.0).color(DIM));
+                ui.label(RichText::new(format!("Saved as the game's folder in game-dir.txt, in the {} folder. Use the folder of the Xbox Series game.", ln())).size(13.0).color(DIM));
                 if ui.add_enabled(!busy, egui::Button::new("Change...")).clicked() {
                     self.pick_game_dir();
                 }
@@ -1195,16 +1401,16 @@ impl App {
                 let s = self.info.saves.clone();
                 let text = match s.newest {
                     Some(t) => format!("Last saved {}  ·  {} files", c::ago(t), s.files),
-                    None => "No saves in this Larp folder yet.".into(),
+                    None => "No saves in this folder yet.".into(),
                 };
                 ui.label(RichText::new(text).color(if s.newest.is_some() { FG } else { WARN }));
                 ui.label(
-                    RichText::new("Kept in data\\ in the Larp folder: updates never touch them. Saves of an older Larp folder can be copied in here; save files that get replaced are backed up first.")
+                    RichText::new("Kept in data\\ in this folder: updates never touch them. Saves of another LARP or VODKA folder can be copied in here; save files that get replaced are backed up first.")
                         .size(13.0)
                         .color(DIM),
                 );
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("Import saves from another Larp folder...")).clicked() {
+                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("Import saves from another folder...")).clicked() {
                         self.import_saves_pick(&ctx);
                     }
                     if ui.add_enabled(s.dir.is_some(), egui::Button::new("Open saves folder")).clicked() {
@@ -1246,7 +1452,7 @@ impl App {
                         }
                         SelfState::Installed(_) => {
                             let running = self.shared.lock().unwrap().running;
-                            if ui.add_enabled(!running, egui::Button::new("Restart now")).on_disabled_hover_text("Close LARP first").clicked() {
+                            if ui.add_enabled(!running, egui::Button::new("Restart now")).on_disabled_hover_text(format!("Close {} first", ln())).clicked() {
                                 c::restart_self();
                             }
                         }
@@ -1272,6 +1478,10 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Build").color(DIM));
+                    if c::layer() == c::Layer::Vodka {
+                        ui.label(c::VODKA_CHANNEL.label);
+                        return;
+                    }
                     let before = self.settings.channel.clone();
                     ui.add_enabled_ui(!busy, |ui| {
                         egui::ComboBox::from_id_salt("build").width(260.0).selected_text(c::channel(&self.settings.channel).label).show_ui(ui, |ui| {
@@ -1287,8 +1497,9 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Source:").color(DIM));
-                    if ui.link(format!("{} releases", c::REPO)).clicked() {
-                        c::open_url(&format!("https://github.com/{}/releases", c::REPO));
+                    let repo = c::layer().repo();
+                    if ui.link(format!("{repo} releases")).clicked() {
+                        c::open_url(&format!("https://github.com/{repo}/releases"));
                     }
                 });
                 let b = match &self.info.backup {
@@ -1315,24 +1526,24 @@ impl App {
                     ui.label(RichText::new("NVIDIA only: run once, and again after a driver update. Windows asks for admin permission.").size(13.0).color(DIM));
                 });
                 let have = self.info.have;
-                let why = if self.shared.lock().unwrap().running { "Close LARP first" } else { "" };
+                let why = if self.shared.lock().unwrap().running { format!("Close {} first", ln()) } else { String::new() };
                 let tool = |ui: &mut egui::Ui, label: &str, enabled: bool, help: &str| -> bool {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let r = ui.add_enabled(enabled, egui::Button::new(label));
-                        let r = if why.is_empty() { r } else { r.on_disabled_hover_text(why) };
+                        let r = if why.is_empty() { r } else { r.on_disabled_hover_text(&why) };
                         ui.label(RichText::new(help).size(13.0).color(DIM));
                         r.clicked()
                     })
                     .inner
                 };
-                if tool(ui, "Clear shader cache", !busy && have, "Fixes broken graphics or crashes after a driver or LARP update. The next start builds the cache again.") {
+                if tool(ui, "Clear shader cache", !busy && have, &format!("Fixes broken graphics or crashes after a driver or {} update. The next start builds the cache again.", ln())) {
                     self.clear_cache(&ctx);
                 }
-                if tool(ui, "Repair LARP files", !busy && self.info.tag.is_some(), "Downloads the release again and puts back only the files that are broken or missing.") {
+                if tool(ui, &format!("Repair {} files", ln()), !busy && self.info.tag.is_some(), "Downloads the release again and puts back only the files that are broken or missing.") {
                     self.repair(&ctx);
                 }
-                if tool(ui, "Reset LARP settings", !busy && have, "Puts the F10 settings back to default. Your current settings are backed up first.") {
+                if tool(ui, &format!("Reset {} settings", ln()), !busy && have, "Puts the F10 settings back to default. Your current settings are backed up first.") {
                     self.reset_settings(&ctx);
                 }
                 ui.add_space(6.0);
@@ -1396,6 +1607,64 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// Minimizes Hotwire while the game runs, and brings it back with the exit code when it ends.
+/// Blocks: runs on a worker thread.
+fn watch_game(sh: &SharedRef, ctx: &egui::Context, mut child: std::process::Child, log: PathBuf) {
+    let name = ln();
+    sh.lock().unwrap().running = true;
+    set_status(sh, ctx, format!("{name} is running.  F10 settings · F9 overlay · Alt+Enter fullscreen"), Tone::Fg);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+    {
+        let mut s = sh.lock().unwrap();
+        s.running = false;
+        s.refresh = true;
+    }
+    if code == 0 {
+        set_status(sh, ctx, format!("{name} closed."), Tone::Dim);
+    } else {
+        set_status(sh, ctx, format!("{name} stopped with code {code}."), Tone::Bad);
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    if code != 0 {
+        // Only once the window is back: Windows hides a dialog whose window is minimized, and
+        // Hotwire would wait on a dialog nobody can see.
+        thread::sleep(Duration::from_millis(800));
+        sh.lock().unwrap().popup = Some((format!("{name} stopped with code {code}."), Some(log).filter(|l| l.is_file())));
+        ctx.request_repaint();
+    }
+}
+
+/// VODKA: downloads the runtime packages that aren't there yet (all of them on a new install).
+/// Returns how many it installed. Runs on a worker thread.
+fn install_missing_runtimes(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path) -> c::Res<usize> {
+    install_runtimes(sh, ctx, root, &rt::missing(root))
+}
+
+fn install_runtimes(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, list: &[&rt::Package]) -> c::Res<usize> {
+    let n = list.len();
+    for (i, p) in list.iter().enumerate() {
+        let mut last = Instant::now() - Duration::from_secs(1);
+        let mut progress = |what: &str, done: u64, total: u64| {
+            if last.elapsed() < Duration::from_millis(100) && done < total {
+                return;
+            }
+            last = Instant::now();
+            let mut s = sh.lock().unwrap();
+            s.progress = Some(if total > 0 { done as f32 / total as f32 } else { 0.0 });
+            s.status = format!("VODKA runtimes {} of {n}: {what}  {:.1} MB", i + 1, done as f64 / 1048576.0);
+            s.tone = Some(Tone::Fg);
+            drop(s);
+            ctx.request_repaint();
+        };
+        progress(p.title, 0, 0);
+        rt::install(root, p, &mut progress)?;
+    }
+    sh.lock().unwrap().progress = None;
+    Ok(n)
+}
+
 /// Downloads and swaps in a new Hotwire.exe. Runs on a worker thread.
 fn install_self(sh: &SharedRef, ctx: &egui::Context, u: c::SelfUpdate) -> SelfState {
     let v = u.version.clone();
@@ -1449,6 +1718,14 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
     }
     let tag = found.release.tag_name.clone();
     if !force && installed.as_deref() == Some(tag.as_str()) {
+        if c::layer() == c::Layer::Vodka && !rt::missing(root).is_empty() {
+            let n = install_missing_runtimes(sh, ctx, root)?;
+            set_status(sh, ctx, format!("✓  Installed {n} VODKA runtime package{}", if n == 1 { "" } else { "s" }), Tone::Good);
+            let mut s = sh.lock().unwrap();
+            s.larp = LarpState::UpToDate;
+            s.refresh = true;
+            return Ok(());
+        }
         // The badge says "Up to date"; the line under it says when it was checked.
         set_status(sh, ctx, "", Tone::Dim);
         let mut s = sh.lock().unwrap();
@@ -1511,8 +1788,12 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
     set_status(sh, ctx, format!("{what}: installing (your cache, saves and settings are kept)..."), Tone::Fg);
     c::install_from_zip(&zip, root, &tag, &actual, installed.as_deref())?;
     let _ = std::fs::remove_dir_all(&work);
+    if c::layer() == c::Layer::Vodka {
+        sh.lock().unwrap().refresh = true;
+        install_missing_runtimes(sh, ctx, root).map_err(|e| format!("VODKA {tag} is installed, but a runtime failed: {e}"))?;
+    }
     let pre = if found.release.is_test() { " (test build)" } else { "" };
-    set_status(sh, ctx, format!("✓  LARP {tag} installed{pre}"), Tone::Good);
+    set_status(sh, ctx, format!("✓  {} {tag} installed{pre}", ln()), Tone::Good);
     let mut s = sh.lock().unwrap();
     s.checked = true;
     s.larp = LarpState::UpToDate;
@@ -1525,7 +1806,7 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
 /// Downloads the installed version again and puts back the files that are missing or differ.
 /// Runs on a worker thread.
 fn run_repair(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &c::Channel, tag: &str) -> c::Res<()> {
-    set_status(sh, ctx, format!("Repair: looking up LARP {tag}..."), Tone::Fg);
+    set_status(sh, ctx, format!("Repair: looking up {} {tag}...", ln()), Tone::Fg);
     let releases = c::fetch_releases().map_err(|e| format!("couldn't reach GitHub ({e})"))?;
     let found = c::find_tag(&releases, tag, ch).ok_or_else(|| format!("{tag} has no {} package on the releases page. Pick the build you have in Settings → Updates.", ch.label))?;
     let work = c::download_dir();
@@ -1567,9 +1848,24 @@ fn run_repair(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
         ctx.request_repaint();
     });
     let _ = std::fs::remove_dir_all(&work);
-    let (checked, fixed) = r?;
+    let (mut checked, mut fixed) = r?;
+    if c::layer() == c::Layer::Vodka {
+        // The runtimes: every file against its SHA-256, and the packages with a broken one again.
+        let mut redo = Vec::new();
+        for (k, p) in rt::PACKAGES.iter().enumerate() {
+            progress(&mut sh.lock().unwrap(), k as f32 / rt::PACKAGES.len() as f32, format!("Repair: checking runtimes  {} of {}", k + 1, rt::PACKAGES.len()));
+            ctx.request_repaint();
+            checked += p.members.len();
+            let bad = rt::broken(root, p);
+            if !bad.is_empty() {
+                fixed.extend(bad.iter().map(|b| if p.folder.is_empty() { b.to_string() } else { format!("{}\\{b}", p.folder) }));
+                redo.push(p);
+            }
+        }
+        install_runtimes(sh, ctx, root, &redo)?;
+    }
     let msg = match fixed.len() {
-        0 => format!("✓  All {checked} LARP files are fine: nothing needed repairing."),
+        0 => format!("✓  All {checked} {} files are fine: nothing needed repairing.", ln()),
         1 => format!("✓  Repaired 1 file ({}). The other {} were fine.", fixed[0], checked - 1),
         n => format!("✓  Repaired {n} files. The other {} were fine.", checked - n),
     };
@@ -1593,10 +1889,13 @@ impl eframe::App for App {
             }
         }
 
-        // Messages from worker threads.
+        // Messages from worker threads. A dialog waits while the window is minimized: Windows
+        // would hide it, and Hotwire would hang on it.
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let (refresh, popup, off) = {
             let mut s = self.shared.lock().unwrap();
-            (std::mem::take(&mut s.refresh), s.popup.take(), std::mem::take(&mut s.turn_off_auto))
+            let popup = if minimized { None } else { s.popup.take() };
+            (std::mem::take(&mut s.refresh), popup, std::mem::take(&mut s.turn_off_auto))
         };
         if off {
             self.settings.auto_update = false;
@@ -1649,7 +1948,11 @@ impl eframe::App for App {
                 .show(ui, |ui| self.main_left(ui));
         }
         if self.show_dlls {
-            self.dll_window(&ctx);
+            if c::layer() == c::Layer::Vodka {
+                self.runtimes_window(&ctx);
+            } else {
+                self.dll_window(&ctx);
+            }
         }
     }
 }
@@ -1685,6 +1988,13 @@ fn selftest() {
                 out.push_str(&line);
                 out.push('\n');
             }
+            c::set_layer(c::Layer::Vodka);
+            out.push_str(&match c::fetch_releases().map(|r| c::find_latest(&r, &c::VODKA_CHANNEL)) {
+                Ok(Some(f)) => format!("vodka -> {}  {}  {}\n", f.release.tag_name, f.asset.name, c::expected_hash(&f).unwrap_or_default()),
+                Ok(None) => "vodka -> none\n".into(),
+                Err(e) => format!("vodka -> ERROR {e}\n"),
+            });
+            c::set_layer(c::Layer::Larp);
             let g = c::gpu();
             out.push_str(&format!("gpu: {} / {}\n", g.name, g.driver));
             out.push_str(&match c::check_self_update() {

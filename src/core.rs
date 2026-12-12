@@ -9,9 +9,9 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const REPO: &str = "larpcity/larp";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 const UA: &str = "hotwire-larp-launcher";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -25,29 +25,125 @@ fn err<E: ToString>(e: E) -> String {
     e.to_string()
 }
 
+// ------------------------------------------------------------------ layers
+
+/// The compatibility layer Hotwire installs and starts: LarpCity's LARP, or VODKA (a fork of it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+    Larp,
+    Vodka,
+}
+
+static LAYER: AtomicU8 = AtomicU8::new(0);
+
+/// The layer chosen in Settings. Switching is only allowed while nothing is running.
+pub fn layer() -> Layer {
+    if LAYER.load(Ordering::Relaxed) == 1 { Layer::Vodka } else { Layer::Larp }
+}
+
+pub fn set_layer(l: Layer) {
+    LAYER.store(if l == Layer::Vodka { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+impl Layer {
+    pub fn from_key(k: &str) -> Layer {
+        if k.eq_ignore_ascii_case("vodka") { Layer::Vodka } else { Layer::Larp }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Layer::Larp => "larp",
+            Layer::Vodka => "vodka",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::Larp => "LARP",
+            Layer::Vodka => "VODKA",
+        }
+    }
+    /// Where its releases are published.
+    pub fn repo(self) -> &'static str {
+        match self {
+            Layer::Larp => "larpcity/larp",
+            Layer::Vodka => "skuza-oss/vodka",
+        }
+    }
+    /// The folder name used when none was chosen.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Layer::Larp => "Larp",
+            Layer::Vodka => "VODKA",
+        }
+    }
+    /// The layer's program inside its folder.
+    pub fn exe(self, root: &Path) -> PathBuf {
+        match self {
+            Layer::Larp => root.join("bin").join("larp.exe"),
+            Layer::Vodka => root.join("vodka.exe"),
+        }
+    }
+    /// The exe as it is written in messages, relative to the folder.
+    pub fn exe_rel(self) -> &'static str {
+        match self {
+            Layer::Larp => "bin\\larp.exe",
+            Layer::Vodka => "vodka.exe",
+        }
+    }
+    /// Where the upscaler DLLs of `kind` (dlss, fsr) are.
+    pub fn dll_dir(self, root: &Path, kind: &str) -> PathBuf {
+        match self {
+            Layer::Larp => root.join("bin").join(kind),
+            Layer::Vodka => root.join(kind),
+        }
+    }
+    /// For a file path inside a downloaded package: the package's top folder, if this is the
+    /// layer's exe (bin\larp.exe, or vodka.exe).
+    fn package_base(self, file: &Path) -> Option<PathBuf> {
+        let name = file.file_name()?.to_string_lossy().to_string();
+        match self {
+            Layer::Larp => {
+                let in_bin = file.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+                (name.eq_ignore_ascii_case("larp.exe") && in_bin).then(|| file.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default())
+            }
+            Layer::Vodka => name.eq_ignore_ascii_case("vodka.exe").then(|| file.parent().map(Path::to_path_buf).unwrap_or_default()),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ channels
 
 pub struct Channel {
     pub key: &'static str,
     pub label: &'static str,
     amd: bool,
+    vodka: bool,
     pub pre: bool,
 }
 
 pub const CHANNELS: [Channel; 4] = [
-    Channel { key: "nvidia", label: "NVIDIA (stable)", amd: false, pre: false },
-    Channel { key: "nvidia-test", label: "NVIDIA (newest test)", amd: false, pre: true },
-    Channel { key: "amd", label: "AMD Radeon (stable)", amd: true, pre: false },
-    Channel { key: "amd-test", label: "AMD Radeon (newest test)", amd: true, pre: true },
+    Channel { key: "nvidia", label: "NVIDIA (stable)", amd: false, vodka: false, pre: false },
+    Channel { key: "nvidia-test", label: "NVIDIA (newest test)", amd: false, vodka: false, pre: true },
+    Channel { key: "amd", label: "AMD Radeon (stable)", amd: true, vodka: false, pre: false },
+    Channel { key: "amd-test", label: "AMD Radeon (newest test)", amd: true, vodka: false, pre: true },
 ];
 
+/// VODKA has one build: NVIDIA RTX.
+pub const VODKA_CHANNEL: Channel = Channel { key: "vodka", label: "VODKA (NVIDIA RTX)", amd: false, vodka: true, pre: false };
+
+/// The build to install: the chosen LARP channel, or VODKA's only build.
 pub fn channel(key: &str) -> &'static Channel {
+    if layer() == Layer::Vodka {
+        return &VODKA_CHANNEL;
+    }
     CHANNELS.iter().find(|c| c.key == key).unwrap_or(&CHANNELS[0])
 }
 
 impl Channel {
     fn matches(&self, asset: &str) -> bool {
         let a = asset.to_ascii_lowercase();
+        if self.vodka {
+            return a == "vodka-win64.zip";
+        }
         if !a.starts_with("larp-v") {
             return false;
         }
@@ -69,7 +165,7 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn default_root() -> PathBuf {
-    exe_dir().join("Larp")
+    exe_dir().join(layer().folder())
 }
 
 /// %LOCALAPPDATA%\Hotwire: Hotwire's settings, downloads and backups, so only Hotwire.exe
@@ -111,7 +207,10 @@ fn write_ini(path: &Path, m: &BTreeMap<String, String>) -> Res<()> {
 
 #[derive(Clone)]
 pub struct Settings {
+    /// "larp" or "vodka".
+    pub layer: String,
     pub larp_dir: Option<PathBuf>,
+    pub vodka_dir: Option<PathBuf>,
     pub channel: String,
     pub console: String,
     pub auto_update: bool,
@@ -130,8 +229,12 @@ impl Settings {
     pub fn load() -> Self {
         let m = read_ini(&Self::file());
         let get = |k: &str| m.get(k).filter(|v| !v.is_empty()).cloned();
+        let layer = Layer::from_key(&get("layer").unwrap_or_default());
+        set_layer(layer);
         Settings {
+            layer: layer.key().into(),
             larp_dir: get("larpDir").map(PathBuf::from),
+            vodka_dir: get("vodkaDir").map(PathBuf::from),
             channel: get("channel").unwrap_or_else(|| detect_channel().to_string()),
             console: get("console").unwrap_or_else(|| "series-x".into()),
             auto_update: get("autoUpdate").map(|v| v != "0").unwrap_or(true),
@@ -143,8 +246,12 @@ impl Settings {
 
     pub fn save(&self) {
         let mut m = BTreeMap::new();
+        m.insert("layer".into(), self.layer.clone());
         if let Some(d) = &self.larp_dir {
             m.insert("larpDir".into(), d.display().to_string());
+        }
+        if let Some(d) = &self.vodka_dir {
+            m.insert("vodkaDir".into(), d.display().to_string());
         }
         m.insert("channel".into(), self.channel.clone());
         m.insert("console".into(), self.console.clone());
@@ -158,8 +265,25 @@ impl Settings {
         let _ = write_ini(&Self::file(), &m);
     }
 
+    pub fn layer(&self) -> Layer {
+        Layer::from_key(&self.layer)
+    }
+
+    /// The folder of the chosen layer.
+    pub fn dir(&self) -> &Option<PathBuf> {
+        if self.layer() == Layer::Vodka { &self.vodka_dir } else { &self.larp_dir }
+    }
+
+    pub fn set_dir(&mut self, d: PathBuf) {
+        if self.layer() == Layer::Vodka {
+            self.vodka_dir = Some(d);
+        } else {
+            self.larp_dir = Some(d);
+        }
+    }
+
     pub fn root(&self) -> PathBuf {
-        self.larp_dir.clone().unwrap_or_else(default_root)
+        self.dir().clone().unwrap_or_else(default_root)
     }
 }
 
@@ -232,12 +356,33 @@ pub fn detect_channel() -> &'static str {
     if g.amd && !g.nvidia { "amd" } else { "nvidia" }
 }
 
+/// A folder of the chosen layer: bin\larp.exe, or vodka.exe.
 pub fn is_larp_folder(d: &Path) -> bool {
-    d.join("bin").join("larp.exe").is_file()
+    is_folder(layer(), d)
 }
 
-/// Looks a few folders deep in the usual places for existing Larp folders (ones with bin\larp.exe).
+pub fn is_folder(l: Layer, d: &Path) -> bool {
+    l.exe(d).is_file()
+}
+
+/// Looks a few folders deep in the usual places for existing folders of the chosen layer.
 pub fn find_existing_larp_folders() -> Vec<PathBuf> {
+    find_folders(&[layer()])
+}
+
+/// Folders that can hold saves to copy in: LARP and VODKA folders, and the data folders VODKA's
+/// own launcher and vodka.exe use when started without Hotwire.
+pub fn find_save_sources() -> Vec<PathBuf> {
+    let mut v = find_folders(&[Layer::Larp, Layer::Vodka]);
+    for (var, sub) in [("APPDATA", "app.skuza.vodka"), ("LOCALAPPDATA", "larp")] {
+        if let Some(b) = std::env::var_os(var) {
+            v.push(PathBuf::from(b).join(sub));
+        }
+    }
+    v
+}
+
+fn find_folders(layers: &[Layer]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
         for d in ["Downloads", "Desktop", "Documents"] {
@@ -250,25 +395,35 @@ pub fn find_existing_larp_folders() -> Vec<PathBuf> {
             roots.push(PathBuf::from(format!("{}:\\{}", letter as char, n)));
         }
     }
+    // VODKA-Setup.exe installs per user.
+    if let Some(b) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(b).join("Programs"));
+    }
+    for n in ["VODKA", "Vodka"] {
+        for letter in b'C'..=b'Z' {
+            roots.push(PathBuf::from(format!("{}:\\{}", letter as char, n)));
+        }
+    }
     let mut found = Vec::new();
     let mut budget = 6000;
     for r in roots {
-        scan(&r, 0, &mut found, &mut budget);
+        scan(&r, 0, layers, &mut found, &mut budget);
     }
     let dl = download_dir();
     found.retain(|d| !d.starts_with(&dl));
     found.sort();
     found.dedup();
-    found.sort_by_key(|d| std::cmp::Reverse(fs::metadata(d.join("bin").join("larp.exe")).and_then(|m| m.modified()).ok()));
+    let exe_time = |d: &PathBuf| layers.iter().find(|l| is_folder(**l, d)).and_then(|l| fs::metadata(l.exe(d)).and_then(|m| m.modified()).ok());
+    found.sort_by_key(|d| std::cmp::Reverse(exe_time(d)));
     found
 }
 
-fn scan(dir: &Path, depth: u32, found: &mut Vec<PathBuf>, budget: &mut i32) {
+fn scan(dir: &Path, depth: u32, layers: &[Layer], found: &mut Vec<PathBuf>, budget: &mut i32) {
     *budget -= 1;
     if *budget <= 0 || !dir.is_dir() {
         return;
     }
-    if is_larp_folder(dir) {
+    if layers.iter().any(|l| is_folder(*l, dir)) {
         found.push(dir.to_path_buf());
         return;
     }
@@ -280,13 +435,13 @@ fn scan(dir: &Path, depth: u32, found: &mut Vec<PathBuf>, budget: &mut i32) {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
         if p.is_dir() && !name.starts_with('.') && name != "node_modules" {
-            scan(&p, depth + 1, found, budget);
+            scan(&p, depth + 1, layers, found, budget);
         }
     }
 }
 
 pub fn count_dlls(root: &Path, sub: &str) -> usize {
-    fs::read_dir(root.join("bin").join(sub))
+    fs::read_dir(layer().dll_dir(root, sub))
         .map(|rd| {
             rd.flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
@@ -322,7 +477,7 @@ pub struct Dll {
 
 /// Every DLL LARP expects in bin\<kind>, found or not, then any other DLL that is there.
 pub fn dlls(root: &Path, kind: &str) -> Vec<Dll> {
-    let dir = root.join("bin").join(kind);
+    let dir = layer().dll_dir(root, kind);
     let mut present: Vec<(String, u64)> = fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -349,7 +504,7 @@ pub fn add_dll(root: &Path, kind: &str, name: &str, from: &Path) -> Res<()> {
     if !picked.eq_ignore_ascii_case(name) {
         return Err(format!("That file is {picked}, not {name}. Pick the file with exactly that name."));
     }
-    let dir = root.join("bin").join(kind);
+    let dir = layer().dll_dir(root, kind);
     fs::create_dir_all(&dir).map_err(err)?;
     fs::copy(from, dir.join(name)).map(|_| ()).map_err(err)
 }
@@ -421,7 +576,12 @@ fn version_in_path(p: &Path) -> Option<String> {
 
 /// For a Larp folder Hotwire didn't install: match bin\larp.exe against the larp.exe
 /// SHA-256 each release lists, then fall back to a version in the folder path.
+/// VODKA's releases list no exe hashes, so a VODKA folder Hotwire didn't install stays unknown
+/// until Hotwire updates it.
 pub fn identify_installed(root: &Path, releases: &[Release]) -> Option<String> {
+    if layer() != Layer::Larp {
+        return None;
+    }
     let exe = root.join("bin").join("larp.exe");
     let hash = sha256_file(&exe).ok()?;
     let tag = releases
@@ -489,7 +649,7 @@ pub fn fetch_releases() -> Res<Vec<Release>> {
         .build()
         .into();
     let mut resp = agent
-        .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=40"))
+        .get(format!("https://api.github.com/repos/{}/releases?per_page=40", layer().repo()))
         .header("User-Agent", UA)
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -625,20 +785,28 @@ fn strip_links(s: &str) -> String {
 
 // ------------------------------------------------------------------ install + backup
 
-fn walk_find_larp_exe(dir: &Path, best: &mut Option<PathBuf>) {
+/// The shallowest package top folder under `dir`: the one holding the layer's exe.
+fn walk_find_base(l: Layer, dir: &Path, best: &mut Option<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            walk_find_larp_exe(&p, best);
-        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"))
-            && p.parent().and_then(|x| x.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-            && best.as_ref().is_none_or(|b| p.as_os_str().len() < b.as_os_str().len())
-        {
-            *best = Some(p);
+            walk_find_base(l, &p, best);
+        } else if let Some(b) = l.package_base(&p) {
+            if best.as_ref().is_none_or(|x| b.as_os_str().len() < x.as_os_str().len()) {
+                *best = Some(b);
+            }
         }
     }
 }
+
+fn not_in_download(l: Layer) -> String {
+    format!("{} was not found in the download. Nothing was changed.", l.exe_rel())
+}
+
+/// VODKA's replacement shaders: a folder an update replaces as a whole, so shaders a newer
+/// release dropped don't stay behind (VODKA warns about files it doesn't know in there).
+const VODKA_SHADERS: &str = "shader-replace";
 
 struct Copier<'a> {
     root: &'a Path,
@@ -647,20 +815,26 @@ struct Copier<'a> {
 }
 
 impl Copier<'_> {
+    /// Copies root\rel into the backup, if there is one.
+    fn backup_only(&mut self, rel: &Path) -> Res<()> {
+        if let Some(b) = &self.backup {
+            let bp = b.join(rel);
+            if let Some(parent) = bp.parent() {
+                fs::create_dir_all(parent).map_err(err)?;
+            }
+            fs::copy(self.root.join(rel), &bp).map_err(err)?;
+            self.backed_up += 1;
+        }
+        Ok(())
+    }
+
     fn file(&mut self, from: &Path, rel: &Path, overwrite: bool) -> Res<()> {
         let to = self.root.join(rel);
         if to.exists() {
             if !overwrite {
                 return Ok(());
             }
-            if let Some(b) = &self.backup {
-                let bp = b.join(rel);
-                if let Some(parent) = bp.parent() {
-                    fs::create_dir_all(parent).map_err(err)?;
-                }
-                fs::copy(&to, &bp).map_err(err)?;
-                self.backed_up += 1;
-            }
+            self.backup_only(rel)?;
             if let Ok(meta) = fs::metadata(&to) {
                 let mut perm = meta.permissions();
                 #[allow(clippy::permissions_set_readonly_false)]
@@ -698,10 +872,10 @@ pub fn install_from_zip(zip_path: &Path, root: &Path, new_tag: &str, sha: &str, 
     let file = fs::File::open(zip_path).map_err(err)?;
     zip::ZipArchive::new(file).map_err(err)?.extract(&ex).map_err(err)?;
 
-    let mut exe = None;
-    walk_find_larp_exe(&ex, &mut exe);
-    let exe = exe.ok_or("bin\\larp.exe was not found in the download. Nothing was changed.")?;
-    let src = exe.parent().and_then(Path::parent).ok_or("bad package layout")?.to_path_buf();
+    let l = layer();
+    let mut src = None;
+    walk_find_base(l, &ex, &mut src);
+    let src = src.ok_or_else(|| not_in_download(l))?;
 
     let mut backup = None;
     if is_larp_folder(root) {
@@ -718,6 +892,22 @@ pub fn install_from_zip(zip_path: &Path, root: &Path, new_tag: &str, sha: &str, 
 
     fs::create_dir_all(root).map_err(err)?;
     let mut c = Copier { root, backup, backed_up: 0 };
+    let shaders = root.join(VODKA_SHADERS);
+    if l == Layer::Vodka && src.join(VODKA_SHADERS).is_dir() && shaders.is_dir() {
+        // Backed up through the copier (so Restore puts them back), then removed.
+        if c.backup.is_some() {
+            let mut b = Copier { root: &shaders, backup: c.backup.as_ref().map(|b| b.join(VODKA_SHADERS)), backed_up: 0 };
+            let mut files = Vec::new();
+            walk_files(&shaders, &mut files);
+            for f in files {
+                if let Ok(rel) = f.strip_prefix(&shaders) {
+                    b.backup_only(rel)?;
+                }
+            }
+            c.backed_up += b.backed_up;
+        }
+        fs::remove_dir_all(&shaders).map_err(|e| format!("{VODKA_SHADERS}: {e}"))?;
+    }
     for e in fs::read_dir(&src).map_err(err)?.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
@@ -757,21 +947,19 @@ fn crc32_file(p: &Path) -> Option<u32> {
 pub fn repair_from_zip(zip_path: &Path, root: &Path, mut progress: impl FnMut(usize, usize)) -> Res<(usize, Vec<String>)> {
     let file = fs::File::open(zip_path).map_err(err)?;
     let mut z = zip::ZipArchive::new(file).map_err(err)?;
-    // The package's top folder: where bin\larp.exe is.
+    // The package's top folder: where bin\larp.exe (or vodka.exe) is.
+    let l = layer();
     let mut base: Option<PathBuf> = None;
     for i in 0..z.len() {
         let e = z.by_index(i).map_err(err)?;
         let Some(p) = e.enclosed_name() else { continue };
-        let is_exe = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"))
-            && p.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-        if is_exe {
-            let b = p.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+        if let Some(b) = l.package_base(&p) {
             if base.as_ref().is_none_or(|x| b.as_os_str().len() < x.as_os_str().len()) {
                 base = Some(b);
             }
         }
     }
-    let base = base.ok_or("bin\\larp.exe was not found in the download. Nothing was changed.")?;
+    let base = base.ok_or_else(|| not_in_download(l))?;
 
     let mut todo = Vec::new();
     for i in 0..z.len() {
@@ -839,6 +1027,9 @@ pub fn restore_backup(root: &Path) -> Res<String> {
         return Err(format!("The backup is of another Larp folder: {}", info.larp_dir));
     }
     let br = backup_root();
+    if br.join("files").join(VODKA_SHADERS).is_dir() && root.join(VODKA_SHADERS).is_dir() {
+        fs::remove_dir_all(root.join(VODKA_SHADERS)).map_err(|e| format!("{VODKA_SHADERS}: {e}"))?;
+    }
     let mut c = Copier { root, backup: None, backed_up: 0 };
     c.tree(&br.join("files"), Path::new(""), true)?;
     let mut m = BTreeMap::new();
@@ -1073,7 +1264,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// The other Larp folder with the newest save, if that save is newer than the newest one in `current`.
 pub fn newer_saves_elsewhere(current: &Path) -> Option<(PathBuf, SystemTime)> {
     let mine = saves_summary(current).newest;
-    find_existing_larp_folders()
+    find_save_sources()
         .into_iter()
         .filter(|d| !same_dir(d, current))
         .filter_map(|d| saves_summary(&d).newest.map(|t| (d, t)))
@@ -1090,7 +1281,7 @@ pub fn has_saves(root: &Path) -> bool {
 /// settings.ini (the F10 menu) is left alone. Returns the number of files copied.
 pub fn import_saves(from: &Path, to: &Path) -> Res<usize> {
     if same_dir(from, to) {
-        return Err("That is the Larp folder Hotwire already uses.".into());
+        return Err("That is the folder Hotwire already uses.".into());
     }
     let titles = title_dirs(from);
     if titles.is_empty() {
@@ -1197,10 +1388,10 @@ fn defaults_text(s: &str) -> String {
 /// Puts LARP's own settings (the F10 menu, data\<title id>\settings.ini) back to default, after
 /// copying them to %LOCALAPPDATA%\Hotwire\settings-backups. Returns the number of files reset.
 pub fn reset_larp_settings(root: &Path) -> Res<usize> {
-    let Ok(rd) = fs::read_dir(root.join("data")) else { return Err("There are no LARP settings yet.".into()) };
+    let Ok(rd) = fs::read_dir(root.join("data")) else { return Err(format!("There are no {} settings yet.", layer().name())) };
     let files: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("settings.ini")).filter(|p| p.is_file()).collect();
     if files.is_empty() {
-        return Err("There are no LARP settings yet: start the game once first.".into());
+        return Err(format!("There are no {} settings yet: start the game once first.", layer().name()));
     }
     let backup = settings_backup_root().join(secs(SystemTime::now()).to_string());
     for f in &files {
@@ -1290,6 +1481,9 @@ pub fn set_option(root: &Path, key: &str, value: &str) -> Res<()> {
 /// version; older packages without it get larp.exe started directly.
 /// Returns the running process and the log it writes.
 pub fn start_game(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<(std::process::Child, PathBuf)> {
+    if layer() == Layer::Vodka {
+        return start_vodka(root, game, series_s, intro);
+    }
     let script = root.join("bin").join("launch.ps1");
     if script.is_file() {
         let mut cmd = Command::new("powershell.exe");
@@ -1331,14 +1525,137 @@ pub fn start_game(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<
     Ok((child, log))
 }
 
-/// Runs `larp.exe nv-profile --mb <mb>` as administrator (Windows asks). Returns its exit code.
-pub fn nvidia_heap_fix(root: &Path, mb: u32) -> Res<i32> {
-    let exe = root.join("bin").join("larp.exe").display().to_string().replace('\'', "''");
+/// Starts vodka.exe the way VODKA's own launcher does, with its defaults: the runtimes beside
+/// vodka.exe, and the cache, saves and logs in the VODKA folder.
+fn start_vodka(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<(std::process::Child, PathBuf)> {
+    let exe = Layer::Vodka.exe(root);
+    let shaders = root.join(VODKA_SHADERS);
+    if !shaders.is_dir() {
+        return Err(format!("{VODKA_SHADERS} is missing from the VODKA folder. Use Repair VODKA files in Settings."));
+    }
+    let data = root.join("data");
+    fs::create_dir_all(data.join("7952987A")).map_err(err)?;
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).map_err(err)?;
+    let logs = root.join("logs");
+    fs::create_dir_all(&logs).map_err(err)?;
+    let log = logs.join("play.log");
+    let out = fs::File::create(&log).map_err(err)?;
+    let errf = out.try_clone().map_err(err)?;
+
+    let fr = get_option(root, "frame_rate").unwrap_or_else(|| "60".into());
+    let mut cmd = Command::new(&exe);
+    cmd.env("LARP_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env("LARP_GAME_DIR", game)
+        .env("LARP_CACHE_DIR", &cache)
+        .env("LARP_DATA_DIR", &data)
+        .env("LARP_SHADER_REPLACE", &shaders)
+        .env("LARP_DLSS_PATH", root.join("dlss"))
+        .env("LARP_FSR_PATH", root.join("fsr"))
+        .env("LARP_XESS_PATH", root.join("xess"))
+        .env("LARP_FRAME_RATE", fr)
+        .env("LARP_RT", "hardware")
+        .env("LARP_SUBRENDER_WORKERS", "8")
+        .env("LARP_LAZY_PIPELINES", "0")
+        .env("LARP_PERF_OVERLAY", "0")
+        .env("LARP_ULTRAWIDE", "0");
+    let streamline = root.join("streamline");
+    if streamline.join("sl.interposer.dll").is_file() {
+        cmd.env("LARP_STREAMLINE_DIR", &streamline);
+        // DLSS frame generation on RTX 20/30/40, as VODKA's launcher does by default.
+        let mfg = root.join("mfg").join("MFGUnlocker.dll");
+        if mfg.is_file() {
+            cmd.env("LARP_MFG_UNLOCKER", &mfg);
+            mark_mfg_menu_seen(&root.join("RTX40MFG-UI.ini"));
+        }
+    }
+    let bindings = game.join("bindings.ini");
+    if bindings.is_file() {
+        cmd.env("LARP_MNK_BINDINGS", bindings);
+    }
+    cmd.arg("run")
+        .arg(game.join(GAME_EXE))
+        .arg("--execute")
+        .args(["--console", if series_s { "series-s" } else { "series-x" }])
+        .arg("--");
+    if !intro {
+        cmd.arg("-skipToIIS");
+    }
+    let child = hidden(cmd.current_dir(root).stdin(Stdio::null()).stdout(out).stderr(errf)).spawn().map_err(err)?;
+    Ok((child, log))
+}
+
+/// `[Overlay] FirstLaunchMenuShown=1` in the MFG Unlocker's settings, so its menu doesn't open
+/// over the game on the first start (it still opens with its hotkey).
+fn mark_mfg_menu_seen(ini: &Path) {
+    let text = fs::read_to_string(ini).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut section = String::new();
+    let mut overlay_end = None;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let t = line.trim().to_string();
+        if t.starts_with('[') {
+            section = t.to_ascii_lowercase();
+            continue;
+        }
+        if section == "[overlay]" {
+            overlay_end = Some(i + 1);
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
+                    if v.trim() == "1" {
+                        return;
+                    }
+                    *line = "FirstLaunchMenuShown=1".into();
+                    let _ = fs::write(ini, lines.join("\r\n") + "\r\n");
+                    return;
+                }
+            }
+        }
+    }
+    let header = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[overlay]"));
+    match overlay_end.or(header.map(|i| i + 1)) {
+        Some(at) => lines.insert(at, "FirstLaunchMenuShown=1".into()),
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[Overlay]".into());
+            lines.push("FirstLaunchMenuShown=1".into());
+        }
+    }
+    let _ = fs::write(ini, lines.join("\r\n") + "\r\n");
+}
+
+/// Runs `vodka.exe nvprofile`, which registers the NVIDIA driver profile VODKA needs. Exit codes:
+/// 0 done, 3 nothing to change, 2 needs administrator permission.
+pub fn vodka_nvprofile(root: &Path) -> Res<i32> {
+    let st = hidden(Command::new(Layer::Vodka.exe(root)).arg("nvprofile").current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()))
+        .status()
+        .map_err(err)?;
+    Ok(st.code().unwrap_or(-1))
+}
+
+fn run_elevated(exe: &Path, dir: &Path, args: &[&str]) -> Res<i32> {
+    let q = |s: &str| s.replace('\'', "''");
+    let list = args.iter().map(|a| format!("'{}'", q(a))).collect::<Vec<_>>().join(",");
     let ps = format!(
-        "try {{ $p = Start-Process -FilePath '{exe}' -ArgumentList 'nv-profile','--mb','{mb}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1223 }}"
+        "try {{ $p = Start-Process -FilePath '{}' -WorkingDirectory '{}' -ArgumentList {list} -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        q(&exe.display().to_string()),
+        q(&dir.display().to_string())
     );
     let st = hidden(Command::new("powershell.exe").args(["-NoProfile", "-Command", &ps])).status().map_err(err)?;
     Ok(st.code().unwrap_or(-1))
+}
+
+/// The NVIDIA driver profile with a bigger shader heap, as administrator (Windows asks).
+/// LARP: `larp.exe nv-profile --mb <mb>`; VODKA: `vodka.exe nvprofile` (it picks the size).
+/// Returns the exit code (0 or 3 is fine, 1223 is cancelled).
+pub fn nvidia_heap_fix(root: &Path, mb: u32) -> Res<i32> {
+    match layer() {
+        Layer::Larp => run_elevated(&Layer::Larp.exe(root), root, &["nv-profile", "--mb", &mb.to_string()]),
+        Layer::Vodka => run_elevated(&Layer::Vodka.exe(root), root, &["nvprofile"]),
+    }
 }
 
 pub fn open_path(p: &Path) {
@@ -1421,6 +1738,38 @@ mod tests {
         assert!(!CHANNELS[0].matches("larp-v1.2.3-windows-UPDATE.zip"));
         assert!(!channel("nvidia-test").matches("larp-v1.2.6-linux-rc.2-linux-FULL.zip"));
         assert!(channel("amd").matches("larp-v1.2.3-amd.2-windows-amd-FULL.zip"));
+        assert!(VODKA_CHANNEL.matches("vodka-win64.zip"));
+        assert!(!VODKA_CHANNEL.matches("VODKA-Setup.exe"));
+        assert!(!VODKA_CHANNEL.matches("SHA256SUMS.txt"));
+        assert!(!CHANNELS[0].matches("vodka-win64.zip"));
+    }
+
+    #[test]
+    fn vodka_layout() {
+        let v = Layer::Vodka;
+        assert_eq!(v.package_base(Path::new("vodka-win64/vodka.exe")), Some(PathBuf::from("vodka-win64")));
+        assert_eq!(v.package_base(Path::new("vodka.exe")), Some(PathBuf::new()));
+        assert_eq!(v.package_base(Path::new("vodka-win64/vodka-launcher.exe")), None);
+        assert_eq!(Layer::Larp.package_base(Path::new("Larp/bin/larp.exe")), Some(PathBuf::from("Larp")));
+        assert_eq!(Layer::Larp.package_base(Path::new("vodka.exe")), None);
+        assert_eq!(v.dll_dir(Path::new("V"), "dlss"), PathBuf::from("V").join("dlss"));
+        assert_eq!(Layer::from_key("VODKA"), v);
+        assert_eq!(Layer::from_key(""), Layer::Larp);
+
+        let d = std::env::temp_dir().join(format!("hotwire-vodka-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert!(!is_folder(v, &d));
+        fs::write(d.join("vodka.exe"), "x").unwrap();
+        assert!(is_folder(v, &d) && !is_folder(Layer::Larp, &d));
+
+        let ini = d.join("RTX40MFG-UI.ini");
+        mark_mfg_menu_seen(&ini);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
+        fs::write(&ini, "[Overlay]\r\nHotkey=F7\r\nFirstLaunchMenuShown=0\r\n[Other]\r\na=1\r\n").unwrap();
+        mark_mfg_menu_seen(&ini);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), "[Overlay]\r\nHotkey=F7\r\nFirstLaunchMenuShown=1\r\n[Other]\r\na=1\r\n");
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn rel(tag: &str, pre: bool, date: &str, asset: &str) -> Release {

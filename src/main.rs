@@ -1,12 +1,14 @@
 #![windows_subsystem = "windows"]
-//! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp) and VODKA
-//! (https://github.com/skuza-oss/vodka).
+//! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp) and the runners
+//! built on it or on VIctory: Larp-AMD, VODKA, ReVIctory and VIctory Bogdy.
 
 mod core;
 mod icon;
+mod portwatch;
 mod runtimes;
 
 use crate::core as c;
+use crate::portwatch as pw;
 use crate::runtimes as rt;
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
 use std::path::PathBuf;
@@ -156,6 +158,64 @@ struct Shared {
     refresh: bool,
     me: SelfState,
     larp: LarpState,
+    /// The newest releases of the chosen runner, for the Release notes page.
+    releases: Vec<RelNote>,
+    port: Option<Result<pw::Report, String>>,
+    port_loading: bool,
+    /// The game Hotwire started has closed (for --exit-on-close).
+    game_ended: bool,
+}
+
+#[derive(Clone)]
+struct RelNote {
+    tag: String,
+    pre: bool,
+    date: String,
+    lines: Vec<(String, bool)>,
+}
+
+/// The newest releases with a package for the build, for the Release notes page.
+fn rel_notes(releases: &[c::Release], ch: &c::Channel) -> Vec<RelNote> {
+    releases
+        .iter()
+        .filter(|r| c::find_tag(releases, &r.tag_name, ch).is_some())
+        .take(12)
+        .map(|r| RelNote {
+            tag: r.tag_name.clone(),
+            pre: r.is_test(),
+            date: r.published_at.as_deref().and_then(|d| d.get(..10)).unwrap_or("").to_string(),
+            lines: c::notes_lines(r.body.as_deref().unwrap_or("")),
+        })
+        .collect()
+}
+
+/// The pages in the sidebar.
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Home,
+    Runners,
+    Notes,
+    Status,
+    Saves,
+    Mods,
+    Settings,
+}
+
+/// The tabs of the Settings page.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Runner,
+    Updates,
+    Tools,
+    Shortcut,
+    Hotwire,
+}
+
+/// `Hotwire.exe --play vodka --console s --exit-on-close`: start a runner straight away.
+struct Cli {
+    play: String,
+    console: Option<String>,
+    exit_on_close: bool,
 }
 
 /// What the LARP badge next to the installed version says.
@@ -271,7 +331,13 @@ fn ln() -> &'static str {
 struct App {
     settings: c::Settings,
     shared: SharedRef,
-    show_settings: bool,
+    page: Page,
+    tab: Tab,
+    /// From the command line, handled at the first frame.
+    cli: Option<Cli>,
+    exit_on_close: bool,
+    /// --console: for this one start.
+    console_once: Option<String>,
     /// The DLL list window is open.
     show_dlls: bool,
     info: Info,
@@ -294,10 +360,17 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        let args: Vec<String> = std::env::args().collect();
+        let value = |k: &str| args.iter().position(|a| a.eq_ignore_ascii_case(k)).and_then(|i| args.get(i + 1)).cloned();
+        let cli = value("--play").map(|play| Cli { play, console: value("--console"), exit_on_close: args.iter().any(|a| a.eq_ignore_ascii_case("--exit-on-close")) });
         App {
             settings: c::Settings::load(),
             shared,
-            show_settings: std::env::args().any(|a| a == "--settings"),
+            page: if args.iter().any(|a| a == "--settings") { Page::Settings } else { Page::Home },
+            tab: Tab::Runner,
+            cli,
+            exit_on_close: false,
+            console_once: None,
             show_dlls: std::env::args().any(|a| a == "--dlls"),
             info: Info::default(),
             info_at: None,
@@ -369,12 +442,19 @@ impl App {
         if self.busy() || to == self.settings.layer() {
             return;
         }
-        let amd_only = self.shared.lock().unwrap().gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
-        if to == c::Layer::Vodka && amd_only {
+        let gpu = self.shared.lock().unwrap().gpu.clone();
+        let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        let nvidia_only = gpu.as_ref().is_some_and(|g| g.nvidia && !g.amd);
+        let warn = match to {
+            c::Layer::Vodka if amd_only => Some("VODKA supports NVIDIA RTX cards only, and this PC has an AMD card: VODKA says AMD cards often crash.".to_string()),
+            c::Layer::Bogdy if nvidia_only => Some("VIctory Bogdy is made for AMD Radeon cards: on NVIDIA it is still experimental.".to_string()),
+            _ => None,
+        };
+        if let Some(w) = warn {
             let r = rfd::MessageDialog::new()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
-                .set_description("VODKA supports NVIDIA RTX cards only, and this PC has an AMD card: VODKA says AMD cards often crash.\n\nSwitch to VODKA anyway?")
+                .set_description(format!("{w}\n\nSwitch to {} anyway?", to.name()))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if r != rfd::MessageDialogResult::Yes {
@@ -383,6 +463,7 @@ impl App {
         }
         let before = self.settings.layer.clone();
         self.settings.layer = to.key().into();
+        self.settings.saved_layer = None;
         c::set_layer(to);
         if self.settings.dir().is_none() {
             let found = c::find_existing_larp_folders();
@@ -416,11 +497,15 @@ impl App {
         {
             let mut s = self.shared.lock().unwrap();
             s.notes = None;
+            s.releases.clear();
             s.larp = LarpState::Unknown;
             s.checked = false;
         }
         self.refresh_info();
         set_status(&self.shared, ctx, format!("Switched to {}.", to.name()), Tone::Dim);
+        if to == c::Layer::Bogdy && !c::pwsh_installed() {
+            set_status(&self.shared, ctx, "Switched to VIctory Bogdy. It needs PowerShell 7: its start script offers to install it.", Tone::Warn);
+        }
         if self.settings.auto_update || !self.info.have {
             self.start_update(ctx, false);
         } else {
@@ -468,6 +553,7 @@ impl App {
             if c::installed_tag(&root).is_none() && c::is_larp_folder(&root) {
                 c::identify_installed(&root, &rel);
             }
+            sh.lock().unwrap().releases = rel_notes(&rel, c::channel(&ch));
             if let Some(f) = c::find_latest(&rel, c::channel(&ch)) {
                 let installed = c::installed_tag(&root);
                 let tag = f.release.tag_name.clone();
@@ -494,19 +580,23 @@ impl App {
             self.start_update(ctx, false);
             return;
         }
+        let l = c::layer();
         let game = match c::game_dir(&root) {
             Some(g) => g,
+            // ReVIctory asks for the game in its own launcher.
+            None if l == c::Layer::ReVictory => PathBuf::new(),
             None => match self.pick_game_dir() {
                 Some(g) => g,
                 None => return,
             },
         };
-        if c::layer() == c::Layer::Vodka {
-            self.play_vodka(ctx, root, game);
+        let series_s = self.console_once.take().unwrap_or_else(|| self.settings.console.clone()) == "series-s";
+        if l == c::Layer::Vodka {
+            self.play_vodka(ctx, root, game, series_s);
             return;
         }
-        match c::start_game(&root, &game, self.settings.console == "series-s", self.settings.intro) {
-            Err(e) => set_status(&self.shared, ctx, format!("Couldn't start LARP: {e}"), Tone::Bad),
+        match c::start_game(&root, &game, series_s, self.settings.intro) {
+            Err(e) => set_status(&self.shared, ctx, format!("Couldn't start {}: {e}", ln()), Tone::Bad),
             Ok((child, log)) => {
                 let (sh, ctx) = (self.shared.clone(), ctx.clone());
                 thread::spawn(move || watch_game(&sh, &ctx, child, log));
@@ -516,11 +606,11 @@ impl App {
 
     /// VODKA: puts in missing runtimes, registers VODKA's NVIDIA driver profile (Windows asks for
     /// administrator permission once if it needs it), then starts the game. On a worker thread.
-    fn play_vodka(&mut self, ctx: &egui::Context, root: PathBuf, game: PathBuf) {
+    fn play_vodka(&mut self, ctx: &egui::Context, root: PathBuf, game: PathBuf, series_s: bool) {
         self.shared.lock().unwrap().busy = true;
         let sh = self.shared.clone();
         let ctx = ctx.clone();
-        let (series_s, intro) = (self.settings.console == "series-s", self.settings.intro);
+        let intro = self.settings.intro;
         let nvidia = self.shared.lock().unwrap().gpu.as_ref().is_some_and(|g| g.nvidia);
         thread::spawn(move || {
             let started = (|| -> c::Res<(std::process::Child, PathBuf)> {
@@ -544,6 +634,30 @@ impl App {
                 Ok((child, log)) => watch_game(&sh, &ctx, child, log),
             }
         });
+    }
+
+    /// `--play <runner> [--console s|x] [--exit-on-close]`: start that runner straight away, for a
+    /// desktop shortcut or a non-Steam game in Steam. The saved choice of runner stays as it is.
+    fn run_cli(&mut self, ctx: &egui::Context, cli: Cli) {
+        let Some(l) = c::LAYERS.into_iter().find(|l| l.key().eq_ignore_ascii_case(cli.play.trim())) else {
+            self.first_run();
+            let keys: Vec<&str> = c::LAYERS.iter().map(|l| l.key()).collect();
+            set_status(&self.shared, ctx, format!("--play {}: there is no such runner. Use one of: {}.", cli.play, keys.join(", ")), Tone::Warn);
+            return;
+        };
+        self.settings.saved_layer = Some(self.settings.layer.clone());
+        self.settings.layer = l.key().into();
+        c::set_layer(l);
+        self.refresh_info();
+        self.check_self(ctx, false);
+        if !self.info.have {
+            set_status(&self.shared, ctx, format!("{} isn't installed in {}. Start Hotwire without --play to install it.", l.name(), self.root().display()), Tone::Warn);
+            return;
+        }
+        self.console_once = cli.console.map(|c| if c.to_ascii_lowercase().starts_with('s') || c.to_ascii_lowercase().ends_with("-s") { "series-s".into() } else { "series-x".into() });
+        self.exit_on_close = cli.exit_on_close;
+        self.load_notes(ctx);
+        self.play(ctx);
     }
 
     fn pick_game_dir(&mut self) -> Option<PathBuf> {
@@ -595,7 +709,7 @@ impl App {
                 return;
             }
         }
-        self.settings.larp_dir = Some(d);
+        self.settings.set_dir(d);
         self.settings.save();
         self.shared.lock().unwrap().notes = None;
         self.refresh_info();
@@ -661,7 +775,7 @@ impl App {
             .set_title("Hotwire: your saves")
             .set_level(rfd::MessageLevel::Info)
             .set_description(format!(
-                "Found a newer save in another LARP or VODKA folder:\n\n{}\nLast saved {}.\n\n{mine}\n\nCopy that save into the folder Hotwire uses?\nSave files it replaces are backed up first, and your F10 settings are kept.",
+                "Found a newer save in another runner's folder:\n\n{}\nLast saved {}.\n\n{mine}\n\nCopy that save into the folder Hotwire uses?\nSave files it replaces are backed up first, and your F10 settings are kept.",
                 from.display(),
                 c::ago(when)
             ))
@@ -804,7 +918,7 @@ impl App {
         if r != rfd::MessageDialogResult::Ok {
             return;
         }
-        self.show_settings = false;
+        self.page = Page::Home;
         self.shared.lock().unwrap().busy = true;
         let (sh, ctx, root) = (self.shared.clone(), ctx.clone(), self.root());
         set_status(&sh, &ctx, "Clearing the shader cache...", Tone::Fg);
@@ -836,7 +950,7 @@ impl App {
         if r != rfd::MessageDialogResult::Ok {
             return;
         }
-        self.show_settings = false;
+        self.page = Page::Home;
         match c::reset_larp_settings(&self.root()) {
             Ok(_) => set_status(&self.shared, ctx, format!("✓  {} settings reset to default. The old ones are in settings-backups.", ln()), Tone::Good),
             Err(e) => set_status(&self.shared, ctx, format!("Couldn't reset the settings: {e}"), Tone::Warn),
@@ -859,7 +973,7 @@ impl App {
         if r != rfd::MessageDialogResult::Ok {
             return;
         }
-        self.show_settings = false;
+        self.page = Page::Home;
         {
             let mut s = self.shared.lock().unwrap();
             s.busy = true;
@@ -896,7 +1010,9 @@ impl App {
             format!("GPU: {}  ·  driver {}", gpu.name, gpu.driver),
             c::windows_version(),
         ];
-        if c::layer() == c::Layer::Vodka {
+        if !c::layer().hotwire_starts() {
+            lines.push(format!("{} starts with its own launcher.", ln()));
+        } else if c::layer() == c::Layer::Vodka {
             let missing: Vec<&str> = rt::missing(&root).iter().map(|p| p.title).collect();
             lines.push(format!(
                 "Runtimes: {} of {}{}",
@@ -925,7 +1041,7 @@ impl App {
             text = text.replace(&home, "%USERPROFILE%");
         }
         ctx.copy_text(text);
-        self.show_settings = false;
+        self.page = Page::Home;
         set_status(&self.shared, ctx, "✓  Bug report copied: paste it into a GitHub issue.", Tone::Good);
     }
 
@@ -1069,64 +1185,6 @@ impl App {
     }
 
     // ---------- UI pieces
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("Hotwire").font(black(26.0)).color(ACCENT));
-            ui.add_space(2.0);
-            ui.label(RichText::new(format!("for {}", ln())).font(FontId::proportional(14.0)).color(DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let gear = if self.show_settings { "✕" } else { "⚙" };
-                let b = egui::Button::new(RichText::new(gear).size(19.0)).min_size(Vec2::splat(44.0)).corner_radius(10);
-                if ui.add(b).on_hover_text(if self.show_settings { "Back" } else { "Settings" }).clicked() {
-                    self.show_settings = !self.show_settings;
-                    self.refresh_info();
-                }
-                ui.add_space(8.0);
-                // Hotwire's own version and whether a newer one is out (laid out right to left).
-                let (me, running) = {
-                    let s = self.shared.lock().unwrap();
-                    (s.me.clone(), s.running)
-                };
-                let ctx = ui.ctx().clone();
-                match &me {
-                    _ if c::is_dev_build() => {
-                        badge(ui, "dev build", Badge::Wait).on_hover_text("A build run from the project folder never updates itself.");
-                    }
-                    SelfState::Unknown => {
-                        badge(ui, "Not checked", Badge::Wait);
-                    }
-                    SelfState::Checking => {
-                        badge(ui, "Checking…", Badge::Wait).on_hover_text("Checking GitHub for a new version of Hotwire");
-                    }
-                    SelfState::UpToDate => {
-                        badge(ui, "✓  Up to date", Badge::Ok).on_hover_text("This is the newest version of Hotwire");
-                    }
-                    SelfState::Available(u) => {
-                        let r = badge(ui, &format!("New version {}  ·  Update", u.version), Badge::New).on_hover_text(format!("Hotwire {} is out: click to download it", u.version));
-                        if r.clicked() {
-                            self.update_self_now(&ctx, u.clone());
-                        }
-                    }
-                    SelfState::Downloading(v, p) => {
-                        badge(ui, &format!("Downloading {v}… {:.0}%", p * 100.0), Badge::Wait);
-                    }
-                    SelfState::Installed(v) => {
-                        let tip = if running { format!("Close {} first, then click to restart Hotwire", ln()) } else { "The new version is installed: click to restart Hotwire".to_string() };
-                        let r = badge(ui, &format!("Restart to use {v}"), Badge::New).on_hover_text(tip);
-                        if r.clicked() && !running {
-                            c::restart_self();
-                        }
-                    }
-                    SelfState::Failed(e) => {
-                        badge(ui, "Couldn't check", Badge::Warn).on_hover_text(format!("Couldn't check for a new Hotwire: {e}"));
-                    }
-                }
-                ui.add_space(2.0);
-                ui.label(RichText::new(format!("Hotwire {}", c::VERSION)).font(mono(14.0)));
-            });
-        });
-    }
-
     fn main_left(&mut self, ui: &mut egui::Ui) {
         let (status, tone, checked, last, progress, busy, running, larp) = {
             let s = self.shared.lock().unwrap();
@@ -1168,8 +1226,8 @@ impl App {
         }
         if !busy {
             let warn = if !self.info.have {
-                format!("No {0} yet. Press Install, or choose your existing {0} folder in Settings (⚙).", ln())
-            } else if self.info.game.is_none() {
+                format!("No {0} yet. Press Install, or choose your existing {0} folder in Settings.", ln())
+            } else if self.info.game.is_none() && c::layer() != c::Layer::ReVictory {
                 "Choose the game folder (Game → Change...) before playing.".to_string()
             } else {
                 String::new()
@@ -1228,7 +1286,14 @@ impl App {
 
         ui.add_space(16.0);
         ui.horizontal(|ui| {
-            let label = if running { "Running..." } else if self.info.have { "▶   Play" } else { "Install" };
+            let own = !c::layer().hotwire_starts();
+            let label = if running {
+                if own { "Open..." } else { "Running..." }
+            } else if self.info.have {
+                if own { "▶   Open" } else { "▶   Play" }
+            } else {
+                "Install"
+            };
             let b = egui::Button::new(RichText::new(label).font(semi(21.0)).color(Color32::from_rgb(20, 10, 16)))
                 .fill(if busy || running { Color32::from_rgb(90, 50, 70) } else { ACCENT })
                 .stroke(Stroke::NONE)
@@ -1244,6 +1309,11 @@ impl App {
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(10.0);
+                if !c::layer().hotwire_starts() {
+                    ui.label(RichText::new(format!("Opens {}'s own {}.", ln(), if c::layer() == c::Layer::Bogdy { "start script, with your game folder" } else { "launcher" })).color(DIM));
+                    ui.label(RichText::new("Pick the console and the graphics settings there.").size(13.0).color(DIM));
+                    return;
+                }
                 let console = if self.settings.console == "series-s" { "Xbox Series S" } else { "Xbox Series X" };
                 let intro = if self.settings.intro { "with intro" } else { "skips intro" };
                 ui.label(RichText::new(format!("{console}  ·  {} fps  ·  {intro}", self.info.fps)).color(DIM));
@@ -1261,7 +1331,10 @@ impl App {
             sys_row(ui, "Game folder", if self.info.game.is_some() { "found" } else { "not set" }, self.info.game.is_some(), true);
             let tag = self.info.tag.clone().unwrap_or_else(|| if self.info.have { "unknown".into() } else { "not installed".into() });
             sys_row(ui, ln(), &tag, self.info.tag.is_some(), true);
-            let (name, text, ok, tip) = if c::layer() == c::Layer::Vodka {
+            let own = !c::layer().hotwire_starts();
+            let (name, text, ok, tip) = if own {
+                (String::new().leak() as &str, String::new(), true, String::new())
+            } else if c::layer() == c::Layer::Vodka {
                 let (found, want) = (self.info.runtimes, rt::PACKAGES.len());
                 let text = if found == want { format!("{found} installed  ›") } else { format!("{found} of {want}  ›") };
                 ("Runtimes", text, found == want, "See VODKA's runtimes: DLSS, Direct3D 12, Streamline and more".to_string())
@@ -1272,13 +1345,15 @@ impl App {
                 let text = if found == want { format!("{found} DLLs  ›") } else { format!("{found} of {want} DLLs  ›") };
                 (name, text, found == want, format!("See which {name} DLLs you have"))
             };
-            let row = sys_row(ui, name, &text, ok, true);
-            let r = ui.interact(row, ui.scope_id().with("dllrow"), egui::Sense::click());
-            if r.hovered() {
-                ui.painter().rect_filled(row.expand(2.0), 6.0, Color32::from_white_alpha(8));
-            }
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
-                self.show_dlls = true;
+            if !own {
+                let row = sys_row(ui, name, &text, ok, true);
+                let r = ui.interact(row, ui.scope_id().with("dllrow"), egui::Sense::click());
+                if r.hovered() {
+                    ui.painter().rect_filled(row.expand(2.0), 6.0, Color32::from_white_alpha(8));
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                    self.show_dlls = true;
+                }
             }
             let gtext = gpu.as_ref().map(|g| if g.driver.is_empty() { g.name.clone() } else { format!("{} · {}", g.name, g.driver) }).unwrap_or_else(|| "checking...".into());
             sys_row(ui, "GPU", &gtext, gpu.as_ref().is_some_and(|g| g.nvidia || g.amd), false);
@@ -1297,6 +1372,11 @@ impl App {
         });
         ui.add_space(12.0);
 
+        if !c::layer().hotwire_starts() {
+            card(ui, "Play as", |ui| {
+                ui.label(RichText::new(format!("{} has its own launcher: the console, frame rate and graphics are set there.", ln())).color(DIM));
+            });
+        } else {
         card(ui, "Play as", |ui| {
             let w = ui.available_width();
             let label = if self.settings.console == "series-s" { "Xbox Series S  (lighter)" } else { "Xbox Series X  (best quality)" };
@@ -1326,6 +1406,7 @@ impl App {
                 }
             });
         });
+        }
         ui.add_space(14.0);
 
         ui.horizontal(|ui| {
@@ -1344,60 +1425,486 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
         let ctx = ui.ctx().clone();
+        let l = c::layer();
+        page_title(ui, "Settings", &format!("For {}, and for Hotwire itself.", ln()));
+        ui.horizontal(|ui| {
+            for (t, label) in [(Tab::Runner, "Runner & game"), (Tab::Updates, "Updates"), (Tab::Tools, "Tools"), (Tab::Shortcut, "Shortcut"), (Tab::Hotwire, "Hotwire")] {
+                let on = self.tab == t;
+                let b = egui::Button::new(RichText::new(label).font(semi(14.0)).color(if on { Color32::from_rgb(20, 10, 16) } else { FG }))
+                    .fill(if on { ACCENT } else { BTN })
+                    .corner_radius(16)
+                    .min_size(Vec2::new(0.0, 32.0));
+                if ui.add(b).clicked() {
+                    self.tab = t;
+                }
+            }
+        });
+        ui.add_space(14.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(780.0);
-            ui.add_space(6.0);
-            ui.label(RichText::new("Settings").font(semi(26.0)));
+            ui.set_max_width(820.0);
+            match self.tab {
+                Tab::Runner => {
+                    card(ui, &format!("{} folder", ln()), |ui| {
+                        ui.label(RichText::new(self.root().display().to_string()).font(mono(13.0)));
+                        let info = if self.info.have {
+                            format!("{} {} is in this folder.", ln(), self.info.tag.clone().unwrap_or_else(|| "(version unknown)".into()))
+                        } else {
+                            format!("No {} here yet: it will be installed into this folder.", ln())
+                        };
+                        ui.label(RichText::new(info).size(13.0).color(DIM));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!busy, egui::Button::new("Choose...")).clicked() {
+                                self.choose_larp_folder(&ctx);
+                            }
+                            if ui.button("Open").clicked() {
+                                c::open_path(&self.root());
+                            }
+                            if ui.button("Other runners...").clicked() {
+                                self.go(Page::Runners, &ctx);
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                    card(ui, "Game", |ui| {
+                        let g = self.info.game.as_ref().map(|g| g.join(c::GAME_EXE).display().to_string()).unwrap_or_else(|| "not set".into());
+                        ui.label(RichText::new(g).font(mono(13.0)));
+                        let help = if l == c::Layer::ReVictory {
+                            "ReVIctory asks for the game in its own launcher. Hotwire keeps this one for the other runners.".to_string()
+                        } else {
+                            format!("Saved as the game's folder in game-dir.txt, in the {} folder. Use the folder of the Xbox Series game.", ln())
+                        };
+                        ui.label(RichText::new(help).size(13.0).color(DIM));
+                        if ui.add_enabled(!busy, egui::Button::new("Change...")).clicked() {
+                            self.pick_game_dir();
+                        }
+                    });
+                }
+                Tab::Updates => {
+                    card(ui, "Updates", |ui| {
+                        if ui.checkbox(&mut self.settings.auto_update, "Check for updates on startup and every 6 hours").changed() {
+                            self.settings.save();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Build").color(DIM));
+                            if l != c::Layer::Larp {
+                                ui.label(c::channel(&self.settings.channel).label);
+                                return;
+                            }
+                            let before = self.settings.channel.clone();
+                            ui.add_enabled_ui(!busy, |ui| {
+                                egui::ComboBox::from_id_salt("build").width(260.0).selected_text(c::channel(&self.settings.channel).label).show_ui(ui, |ui| {
+                                    for ch in &c::CHANNELS {
+                                        ui.selectable_value(&mut self.settings.channel, ch.key.to_string(), ch.label);
+                                    }
+                                });
+                            });
+                            if self.settings.channel != before {
+                                self.settings.save();
+                                self.start_update(&ctx, false);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Source:").color(DIM));
+                            let repo = l.repo();
+                            if ui.link(format!("{repo} releases")).clicked() {
+                                c::open_url(&format!("https://github.com/{repo}/releases"));
+                            }
+                        });
+                        let b = match &self.info.backup {
+                            Some((tag, by)) => format!("Backup of {tag} (from before the update to {by}) is in {}", c::backup_root_display()),
+                            None => format!("Before an update, the files it replaces are saved to {}", c::backup_root_display()),
+                        };
+                        ui.label(RichText::new(b).size(13.0).color(DIM));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!busy && self.info.backup.is_some(), egui::Button::new("Restore previous version")).clicked() {
+                                self.restore(&ctx);
+                            }
+                            if ui.add_enabled(!busy && self.info.have, egui::Button::new("Reinstall current build")).clicked() {
+                                self.start_update(&ctx, true);
+                            }
+                        });
+                    });
+                }
+                Tab::Tools => {
+                    card(ui, "Tools", |ui| {
+                        let have = self.info.have;
+                        let own = !l.hotwire_starts();
+                        let why = if self.shared.lock().unwrap().running {
+                            format!("Close {} first", ln())
+                        } else if own {
+                            format!("{} does this in its own launcher", ln())
+                        } else {
+                            String::new()
+                        };
+                        let tool = |ui: &mut egui::Ui, label: &str, enabled: bool, help: &str| -> bool {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let r = ui.add_enabled(enabled, egui::Button::new(label));
+                                let r = if why.is_empty() { r } else { r.on_disabled_hover_text(&why) };
+                                ui.label(RichText::new(help).size(13.0).color(DIM));
+                                r.clicked()
+                            })
+                            .inner
+                        };
+                        if tool(ui, "NVIDIA shader heap fix", !busy && have && !own, "NVIDIA only: run once, and again after a driver update. Windows asks for admin permission.") {
+                            self.nvidia_fix(&ctx);
+                        }
+                        if tool(ui, "Clear shader cache", !busy && have && !own, &format!("Fixes broken graphics or crashes after a driver or {} update. The next start builds the cache again.", ln())) {
+                            self.clear_cache(&ctx);
+                        }
+                        if tool(ui, &format!("Repair {} files", ln()), !busy && self.info.tag.is_some(), "Downloads the release again and puts back only the files that are broken or missing.") {
+                            self.repair(&ctx);
+                        }
+                        if tool(ui, &format!("Reset {} settings", ln()), !busy && have && !own, "Puts the F10 settings back to default. Your current settings are backed up first.") {
+                            self.reset_settings(&ctx);
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy bug report").clicked() {
+                                self.copy_report(&ctx);
+                            }
+                            if ui.button("Open logs").clicked() {
+                                c::open_path(&c::logs_dir(l, &self.root()));
+                            }
+                            ui.label(RichText::new("Versions, GPU, DLLs and the end of play.log, ready to paste into a GitHub issue.").size(13.0).color(DIM));
+                        });
+                    });
+                }
+                Tab::Shortcut => {
+                    card(ui, "Start from a shortcut or from Steam", |ui| {
+                        let args = format!("--play {} --exit-on-close", l.key());
+                        ui.label(format!("Starts {} right away, with your Play as settings, and closes Hotwire when the game ends.", ln()));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("Hotwire.exe {args}")).font(mono(14.0)));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Create desktop shortcut").clicked() {
+                                match c::create_shortcut(&format!("{} (Hotwire)", ln()), &args) {
+                                    Ok(p) => set_status(&self.shared, &ctx, format!("✓  Shortcut made: {}", p.display()), Tone::Good),
+                                    Err(e) => set_status(&self.shared, &ctx, format!("Couldn't make the shortcut: {e}"), Tone::Bad),
+                                }
+                            }
+                            if ui.button("Copy launch options").clicked() {
+                                ctx.copy_text(args.clone());
+                                set_status(&self.shared, &ctx, "✓  Launch options copied.", Tone::Good);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Steam: Games → Add a Non-Steam Game, pick Hotwire.exe, then paste the launch options into its Properties → Launch Options. Add --console s or --console x to pick the console for that start only. Runners: larp, larp-amd, vodka, revictory, bogdy.")
+                                .size(13.0)
+                                .color(DIM),
+                        );
+                        let status = self.shared.lock().unwrap().status.clone();
+                        if status.starts_with("✓  Shortcut") || status.starts_with("✓  Launch options") || status.starts_with("Couldn't make") {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(status).color(GOOD));
+                        }
+                    });
+                }
+                Tab::Hotwire => {
+                    card(ui, "Hotwire", |ui| {
+                        let me = self.shared.lock().unwrap().me.clone();
+                        let state = match &me {
+                            _ if c::is_dev_build() => "This is a development build: it never updates itself.".to_string(),
+                            SelfState::Unknown => "Not checked yet.".into(),
+                            SelfState::Checking => "Checking for a new version...".into(),
+                            SelfState::UpToDate => "✓  This is the newest version.".into(),
+                            SelfState::Available(u) => format!("Version {} is available.", u.version),
+                            SelfState::Downloading(v, p) => format!("Downloading {v}... {:.0}%", p * 100.0),
+                            SelfState::Installed(v) => format!("Version {v} is installed: restart Hotwire to use it."),
+                            SelfState::Failed(e) => format!("Couldn't check: {e}"),
+                        };
+                        ui.label(RichText::new(format!("Hotwire {}", c::VERSION)).font(mono(14.0)));
+                        ui.label(RichText::new(state).size(13.0).color(DIM));
+                        if ui.checkbox(&mut self.settings.auto_self, "Install new versions of Hotwire by itself").changed() {
+                            self.settings.save();
+                        }
+                        ui.horizontal(|ui| {
+                            let checking = matches!(me, SelfState::Checking | SelfState::Downloading(..));
+                            match &me {
+                                SelfState::Available(u) => {
+                                    if ui.button("Update now").clicked() {
+                                        self.update_self_now(&ctx, u.clone());
+                                    }
+                                }
+                                SelfState::Installed(_) => {
+                                    let running = self.shared.lock().unwrap().running;
+                                    if ui.add_enabled(!running, egui::Button::new("Restart now")).on_disabled_hover_text(format!("Close {} first", ln())).clicked() {
+                                        c::restart_self();
+                                    }
+                                }
+                                _ => {
+                                    if ui.add_enabled(!checking && !c::is_dev_build(), egui::Button::new("Check for Hotwire update")).clicked() {
+                                        if matches!(me, SelfState::Failed(_) | SelfState::UpToDate | SelfState::Unknown) {
+                                            self.shared.lock().unwrap().me = SelfState::Unknown;
+                                        }
+                                        self.check_self(&ctx, self.settings.auto_self);
+                                    }
+                                }
+                            }
+                            if ui.link(format!("{} releases", c::SELF_REPO)).clicked() {
+                                c::open_url(&format!("https://github.com/{}/releases", c::SELF_REPO));
+                            }
+                        });
+                    });
+                }
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    // ---------- navigation
+    fn go(&mut self, page: Page, ctx: &egui::Context) {
+        self.page = page;
+        self.refresh_info();
+        match page {
+            Page::Runners | Page::Status => self.load_port(ctx, false),
+            Page::Notes if self.shared.lock().unwrap().releases.is_empty() => self.load_notes(ctx),
+            _ => {}
+        }
+    }
+
+    /// Portwatch VI's data, on a worker thread.
+    fn load_port(&self, ctx: &egui::Context, again: bool) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.port_loading || (!again && s.port.is_some()) {
+                return;
+            }
+            s.port_loading = true;
+        }
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        thread::spawn(move || {
+            let r = pw::fetch();
+            let mut s = sh.lock().unwrap();
+            s.port = Some(r);
+            s.port_loading = false;
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(20.0);
+        ui.label(RichText::new("Hotwire").font(black(28.0)).color(ACCENT));
+        ui.label(RichText::new(format!("for {}", ln())).size(14.0).color(DIM));
+        ui.add_space(18.0);
+        let groups: [(&str, &[(Page, &str, &str)]); 3] = [
+            ("PLAY", &[(Page::Home, "🏠", "Home"), (Page::Runners, "🚀", "Runners")]),
+            ("NEWS", &[(Page::Notes, "📰", "Release notes"), (Page::Status, "📊", "Port status")]),
+            ("LIBRARY", &[(Page::Saves, "💾", "Saves"), (Page::Mods, "🔧", "Mods")]),
+        ];
+        for (group, items) in groups {
+            ui.label(RichText::new(group).size(11.5).color(DIM));
+            ui.add_space(2.0);
+            for (p, icon, label) in items {
+                if nav_item(ui, icon, label, self.page == *p) {
+                    self.go(*p, &ctx);
+                }
+            }
+            ui.add_space(12.0);
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(18.0);
+            self.self_badge(ui);
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Hotwire {}", c::VERSION)).font(mono(13.0)).color(DIM));
             ui.add_space(10.0);
+            if nav_item(ui, "⚙", "Settings", self.page == Page::Settings) {
+                self.go(Page::Settings, &ctx);
+            }
+        });
+    }
 
-            card(ui, "Layer", |ui| {
-                let cur = self.settings.layer();
-                let mut pick = cur;
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.radio_value(&mut pick, c::Layer::Larp, "LARP  (LarpCity: NVIDIA, AMD and test builds)");
-                    ui.radio_value(&mut pick, c::Layer::Vodka, "VODKA  (skuza's fork of LARP: NVIDIA RTX only)");
+    /// Hotwire's own version: up to date, or a newer one to install.
+    fn self_badge(&mut self, ui: &mut egui::Ui) {
+        let (me, running) = {
+            let s = self.shared.lock().unwrap();
+            (s.me.clone(), s.running)
+        };
+        let ctx = ui.ctx().clone();
+        match &me {
+            _ if c::is_dev_build() => {
+                badge(ui, "dev build", Badge::Wait).on_hover_text("A build run from the project folder never updates itself.");
+            }
+            SelfState::Unknown => {
+                badge(ui, "Not checked", Badge::Wait);
+            }
+            SelfState::Checking => {
+                badge(ui, "Checking…", Badge::Wait).on_hover_text("Checking GitHub for a new version of Hotwire");
+            }
+            SelfState::UpToDate => {
+                badge(ui, "✓  Up to date", Badge::Ok).on_hover_text("This is the newest version of Hotwire");
+            }
+            SelfState::Available(u) => {
+                let r = badge(ui, &format!("Update to {}", u.version), Badge::New).on_hover_text(format!("Hotwire {} is out: click to download it", u.version));
+                if r.clicked() {
+                    self.update_self_now(&ctx, u.clone());
+                }
+            }
+            SelfState::Downloading(v, p) => {
+                badge(ui, &format!("{v}… {:.0}%", p * 100.0), Badge::Wait);
+            }
+            SelfState::Installed(v) => {
+                let tip = if running { format!("Close {} first, then click to restart Hotwire", ln()) } else { "The new version is installed: click to restart Hotwire".to_string() };
+                let r = badge(ui, &format!("Restart for {v}"), Badge::New).on_hover_text(tip);
+                if r.clicked() && !running {
+                    c::restart_self();
+                }
+            }
+            SelfState::Failed(e) => {
+                badge(ui, "Couldn't check", Badge::Warn).on_hover_text(format!("Couldn't check for a new Hotwire: {e}"));
+            }
+        }
+    }
+
+    // ---------- Runners
+    fn runners_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let busy = self.busy();
+        let gpu = self.shared.lock().unwrap().gpu.clone();
+        let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        let suggested: [c::Layer; 3] = if amd_only { [c::Layer::LarpAmd, c::Layer::Larp, c::Layer::Bogdy] } else { [c::Layer::Vodka, c::Layer::Larp, c::Layer::LarpAmd] };
+        let port = self.shared.lock().unwrap().port.clone();
+        let mut pick = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(860.0);
+            page_title(ui, "Runners", "Hotwire installs, updates and starts the runner you pick. Each keeps its own folder, saves and settings, so you can switch back and forth.");
+            if let Some(g) = &gpu {
+                let names: Vec<&str> = suggested.iter().map(|l| l.name()).collect();
+                ui.label(RichText::new(format!("Suggested for your {}: {}", g.name, names.join(", "))).color(DIM));
+                ui.add_space(10.0);
+            }
+            for l in c::LAYERS {
+                let cur = l == c::layer();
+                let root = self.settings.root_of(l);
+                let have = c::is_folder(l, &root);
+                let tag = c::installed_tag_for(l, &root);
+                card_frame(ui, cur, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(l.name()).font(semi(18.0)));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(l.cards()).size(13.0).color(DIM));
+                        if suggested.contains(&l) {
+                            ui.add_space(4.0);
+                            badge(ui, "Suggested", Badge::Wait);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("GitHub").on_hover_text(format!("github.com/{}", l.repo())).clicked() {
+                                c::open_url(&format!("https://github.com/{}", l.repo()));
+                            }
+                            if cur {
+                                badge(ui, "✓  In use", Badge::Ok);
+                            } else {
+                                let b = egui::Button::new(RichText::new("Use").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(64.0, 30.0));
+                                if ui.add_enabled(!busy, b).on_disabled_hover_text("Wait until Hotwire is done, or close the game").clicked() {
+                                    pick = Some(l);
+                                }
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(l.blurb()).color(DIM));
+                    let state = if have {
+                        format!("{} installed in {}", tag.as_deref().unwrap_or("Version unknown,"), root.display())
+                    } else if self.settings.dir_of(l).is_some() {
+                        format!("Not installed yet. It goes into {}", root.display())
+                    } else {
+                        "Not installed".to_string()
+                    };
+                    ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
+                    if let Some(Ok(r)) = &port {
+                        if let Some((i, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
+                            ui.label(
+                                RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", i + 1, b.score, b.reached, b.testers))
+                                    .size(13.0)
+                                    .color(DIM),
+                            );
+                        }
+                    }
                 });
-                ui.label(
-                    RichText::new("Each keeps its own folder, saves and settings. Hotwire installs, updates and starts the one you pick.")
-                        .size(13.0)
-                        .color(DIM),
-                );
-                if pick != cur {
-                    self.switch_layer(&ctx, pick);
+                ui.add_space(10.0);
+            }
+            ui.label(
+                RichText::new("ReVIctory and VIctory Bogdy have their own launcher or start script: Hotwire installs and updates them, and Play opens it.")
+                    .size(13.0)
+                    .color(DIM),
+            );
+            ui.add_space(20.0);
+        });
+        if let Some(l) = pick {
+            self.switch_layer(&ctx, l);
+            if c::layer() == l {
+                self.page = Page::Home;
+            }
+        }
+    }
+
+    // ---------- Release notes
+    fn notes_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let (rels, busy) = {
+            let s = self.shared.lock().unwrap();
+            (s.releases.clone(), s.busy)
+        };
+        let installed = self.info.tag.clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(820.0);
+            page_title(ui, "Release notes", &format!("What changed in {}, newest first, from its releases on GitHub.", ln()));
+            ui.horizontal(|ui| {
+                let repo = c::layer().repo();
+                if ui.link(format!("{repo} releases")).clicked() {
+                    c::open_url(&format!("https://github.com/{repo}/releases"));
+                }
+                if ui.add_enabled(!busy, egui::Button::new("↻  Reload")).clicked() {
+                    self.load_notes(&ctx);
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            if rels.is_empty() {
+                ui.label(RichText::new("Loading the releases...").color(DIM));
+            }
+            for (i, r) in rels.iter().enumerate() {
+                let mut head = format!("{}   ·   {}", r.tag, r.date);
+                if r.pre {
+                    head.push_str("   ·   test build");
+                }
+                if installed.as_deref() == Some(r.tag.as_str()) {
+                    head.push_str("   ·   installed");
+                }
+                card(ui, "", |ui| {
+                    egui::CollapsingHeader::new(RichText::new(head).font(semi(16.0)))
+                        .id_salt(("rel", &r.tag))
+                        .default_open(i == 0)
+                        .show(ui, |ui| notes_ui(ui, &r.lines));
+                });
+                ui.add_space(8.0);
+            }
+            ui.add_space(20.0);
+        });
+    }
 
-            card(ui, &format!("{} folder", ln()), |ui| {
-                ui.label(RichText::new(self.root().display().to_string()).font(mono(13.0)));
-                let info = if self.info.have {
-                    format!("{} {} is in this folder.", ln(), self.info.tag.clone().unwrap_or_else(|| "(version unknown)".into()))
-                } else {
-                    format!("No {} here yet: it will be installed into this folder.", ln())
-                };
-                ui.label(RichText::new(info).size(13.0).color(DIM));
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Choose...")).clicked() {
-                        self.choose_larp_folder(&ctx);
-                    }
-                    if ui.button("Open").clicked() {
-                        c::open_path(&self.root());
+    // ---------- Saves
+    fn saves_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let busy = self.busy();
+        let l = c::layer();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(820.0);
+            page_title(ui, "Saves", &format!("{}'s saves, and the saves of your other runners.", ln()));
+            if !l.hotwire_starts() {
+                card(ui, &format!("{} keeps its saves itself", ln()), |ui| {
+                    let d = c::own_data_dir(l);
+                    ui.label(RichText::new(d.display().to_string()).font(mono(13.0)));
+                    ui.label(RichText::new(format!("{} chooses where its saves and settings go, and keeps its own save profiles. Hotwire doesn't copy them.", ln())).size(13.0).color(DIM));
+                    if ui.add_enabled(d.is_dir(), egui::Button::new("Open folder")).clicked() {
+                        c::open_path(&d);
                     }
                 });
-            });
-            ui.add_space(12.0);
-
-            card(ui, "Game", |ui| {
-                let g = self.info.game.as_ref().map(|g| g.join(c::GAME_EXE).display().to_string()).unwrap_or_else(|| "not set".into());
-                ui.label(RichText::new(g).font(mono(13.0)));
-                ui.label(RichText::new(format!("Saved as the game's folder in game-dir.txt, in the {} folder. Use the folder of the Xbox Series game.", ln())).size(13.0).color(DIM));
-                if ui.add_enabled(!busy, egui::Button::new("Change...")).clicked() {
-                    self.pick_game_dir();
-                }
-            });
-            ui.add_space(12.0);
-
-            card(ui, "Saves", |ui| {
+                return;
+            }
+            card(ui, &format!("{} saves", ln()), |ui| {
                 let s = self.info.saves.clone();
                 let text = match s.newest {
                     Some(t) => format!("Last saved {}  ·  {} files", c::ago(t), s.files),
@@ -1405,12 +1912,12 @@ impl App {
                 };
                 ui.label(RichText::new(text).color(if s.newest.is_some() { FG } else { WARN }));
                 ui.label(
-                    RichText::new("Kept in data\\ in this folder: updates never touch them. Saves of another LARP or VODKA folder can be copied in here; save files that get replaced are backed up first.")
+                    RichText::new("Kept in data\\ in the runner's folder: updates never touch them. Save files that get replaced when you copy saves in are backed up first.")
                         .size(13.0)
                         .color(DIM),
                 );
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("Import saves from another folder...")).clicked() {
+                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("Import saves from a folder...")).clicked() {
                         self.import_saves_pick(&ctx);
                     }
                     if ui.add_enabled(s.dir.is_some(), egui::Button::new("Open saves folder")).clicked() {
@@ -1424,156 +1931,302 @@ impl App {
                 });
             });
             ui.add_space(12.0);
-
-            card(ui, "Hotwire", |ui| {
-                let me = self.shared.lock().unwrap().me.clone();
-                let state = match &me {
-                    _ if c::is_dev_build() => "This is a development build: it never updates itself.".to_string(),
-                    SelfState::Unknown => "Not checked yet.".into(),
-                    SelfState::Checking => "Checking for a new version...".into(),
-                    SelfState::UpToDate => "✓  This is the newest version.".into(),
-                    SelfState::Available(u) => format!("Version {} is available.", u.version),
-                    SelfState::Downloading(v, p) => format!("Downloading {v}... {:.0}%", p * 100.0),
-                    SelfState::Installed(v) => format!("Version {v} is installed: restart Hotwire to use it."),
-                    SelfState::Failed(e) => format!("Couldn't check: {e}"),
-                };
-                ui.label(RichText::new(format!("Hotwire {}", c::VERSION)).font(mono(14.0)));
-                ui.label(RichText::new(state).size(13.0).color(DIM));
-                if ui.checkbox(&mut self.settings.auto_self, "Install new versions of Hotwire by itself").changed() {
-                    self.settings.save();
-                }
-                ui.horizontal(|ui| {
-                    let checking = matches!(me, SelfState::Checking | SelfState::Downloading(..));
-                    match &me {
-                        SelfState::Available(u) => {
-                            if ui.button("Update now").clicked() {
-                                self.update_self_now(&ctx, u.clone());
-                            }
-                        }
-                        SelfState::Installed(_) => {
-                            let running = self.shared.lock().unwrap().running;
-                            if ui.add_enabled(!running, egui::Button::new("Restart now")).on_disabled_hover_text(format!("Close {} first", ln())).clicked() {
-                                c::restart_self();
-                            }
-                        }
-                        _ => {
-                            if ui.add_enabled(!checking && !c::is_dev_build(), egui::Button::new("Check for Hotwire update")).clicked() {
-                                if matches!(me, SelfState::Failed(_) | SelfState::UpToDate | SelfState::Unknown) {
-                                    self.shared.lock().unwrap().me = SelfState::Unknown;
-                                }
-                                self.check_self(&ctx, self.settings.auto_self);
-                            }
-                        }
-                    }
-                    if ui.link(format!("{} releases", c::SELF_REPO)).clicked() {
-                        c::open_url(&format!("https://github.com/{}/releases", c::SELF_REPO));
-                    }
-                });
-            });
-            ui.add_space(12.0);
-
-            card(ui, "Updates", |ui| {
-                if ui.checkbox(&mut self.settings.auto_update, "Check for updates on startup and every 6 hours").changed() {
-                    self.settings.save();
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Build").color(DIM));
-                    if c::layer() == c::Layer::Vodka {
-                        ui.label(c::VODKA_CHANNEL.label);
-                        return;
-                    }
-                    let before = self.settings.channel.clone();
-                    ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("build").width(260.0).selected_text(c::channel(&self.settings.channel).label).show_ui(ui, |ui| {
-                            for ch in &c::CHANNELS {
-                                ui.selectable_value(&mut self.settings.channel, ch.key.to_string(), ch.label);
+            let mut copy_from = None;
+            card(ui, "Your other runners", |ui| {
+                let mut any = false;
+                for other in c::LAYERS.into_iter().filter(|o| *o != l && o.hotwire_starts()) {
+                    let Some(dir) = self.settings.dir_of(other).cloned() else { continue };
+                    let s = c::saves_summary(&dir);
+                    let Some(t) = s.newest else { continue };
+                    any = true;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(other.name()).font(semi(14.5)));
+                        ui.label(RichText::new(format!("Last saved {}  ·  {} files", c::ago(t), s.files)).size(13.0).color(DIM));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!busy && self.info.have, egui::Button::new(format!("Copy into {}", ln()))).clicked() {
+                                copy_from = Some((other, dir.clone()));
                             }
                         });
                     });
-                    if self.settings.channel != before {
-                        self.settings.save();
-                        self.start_update(&ctx, false);
-                    }
+                    ui.label(RichText::new(dir.display().to_string()).font(mono(12.0)).color(DIM));
+                    ui.add_space(8.0);
+                }
+                if !any {
+                    ui.label(RichText::new("None of your other runners has saves yet.").color(DIM));
+                }
+            });
+            if let Some((other, dir)) = copy_from {
+                let r = rfd::MessageDialog::new()
+                    .set_title("Hotwire: your saves")
+                    .set_description(format!(
+                        "Copy {}'s saves into {}?\n\nSave files they replace are backed up first, and {}'s F10 settings are kept.",
+                        other.name(),
+                        ln(),
+                        ln()
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if r == rfd::MessageDialogResult::Yes {
+                    self.import_saves_from(&ctx, &dir);
+                }
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    // ---------- Mods
+    fn mods_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let running = self.shared.lock().unwrap().running;
+        let l = c::layer();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(820.0);
+            page_title(ui, "Mods", &format!("{} loads the .dll and .asi mods in its mods folder when the game starts.", ln()));
+            if !l.hotwire_starts() {
+                card(ui, "", |ui| {
+                    ui.label(format!("{} handles mods itself: see its own launcher and README.", ln()));
                 });
+                return;
+            }
+            let dir = self.root().join("mods");
+            let mods = c::list_mods(&dir);
+            card(ui, "Mods folder", |ui| {
+                ui.label(RichText::new(dir.display().to_string()).font(mono(13.0)));
+                ui.label(RichText::new("Only add mods you trust: a mod runs inside the game, with the same rights as the game. A ViceHook.dll in this folder loads the .asi plugins next to it itself.").size(13.0).color(WARN));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Source:").color(DIM));
-                    let repo = c::layer().repo();
-                    if ui.link(format!("{repo} releases")).clicked() {
-                        c::open_url(&format!("https://github.com/{repo}/releases"));
+                    if ui.add_enabled(self.info.have && !running, egui::Button::new("Add mod...")).on_disabled_hover_text(format!("Install {0} first, or close {0}", ln())).clicked() {
+                        self.add_mods(&ctx, &dir);
                     }
-                });
-                let b = match &self.info.backup {
-                    Some((tag, by)) => format!("Backup of {tag} (from before the update to {by}) is in {}", c::backup_root_display()),
-                    None => format!("Before an update, the files it replaces are saved to {}", c::backup_root_display()),
-                };
-                ui.label(RichText::new(b).size(13.0).color(DIM));
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && self.info.backup.is_some(), egui::Button::new("Restore previous version")).clicked() {
-                        self.restore(&ctx);
-                    }
-                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("Reinstall current build")).clicked() {
-                        self.start_update(&ctx, true);
+                    if ui.button("Open folder").clicked() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        c::open_path(&dir);
                     }
                 });
             });
             ui.add_space(12.0);
-
-            card(ui, "Tools", |ui| {
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && self.info.have, egui::Button::new("NVIDIA shader heap fix")).clicked() {
-                        self.nvidia_fix(&ctx);
-                    }
-                    ui.label(RichText::new("NVIDIA only: run once, and again after a driver update. Windows asks for admin permission.").size(13.0).color(DIM));
-                });
-                let have = self.info.have;
-                let why = if self.shared.lock().unwrap().running { format!("Close {} first", ln()) } else { String::new() };
-                let tool = |ui: &mut egui::Ui, label: &str, enabled: bool, help: &str| -> bool {
-                    ui.add_space(6.0);
+            card(ui, &format!("{} mod{}", mods.len(), if mods.len() == 1 { "" } else { "s" }), |ui| {
+                if mods.is_empty() {
+                    ui.label(RichText::new("No mods yet.").color(DIM));
+                }
+                for m in &mods {
                     ui.horizontal(|ui| {
-                        let r = ui.add_enabled(enabled, egui::Button::new(label));
-                        let r = if why.is_empty() { r } else { r.on_disabled_hover_text(&why) };
-                        ui.label(RichText::new(help).size(13.0).color(DIM));
-                        r.clicked()
-                    })
-                    .inner
-                };
-                if tool(ui, "Clear shader cache", !busy && have, &format!("Fixes broken graphics or crashes after a driver or {} update. The next start builds the cache again.", ln())) {
-                    self.clear_cache(&ctx);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 22.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.5, if m.on { GOOD } else { DIM });
+                        ui.label(RichText::new(&m.name).font(mono(13.5)).color(if m.on { FG } else { DIM }));
+                        ui.label(RichText::new(size_text(m.size)).size(13.0).color(DIM));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if m.on { "Turn off" } else { "Turn on" };
+                            if ui.add_enabled(!running, egui::Button::new(label)).on_disabled_hover_text(format!("Close {} first", ln())).clicked() {
+                                match c::toggle_mod(&dir, m) {
+                                    Ok(()) => set_status(&self.shared, &ctx, format!("{} {}", m.name, if m.on { "is off" } else { "is on" }), Tone::Dim),
+                                    Err(e) => set_status(&self.shared, &ctx, format!("Couldn't change {}: {e}", m.name), Tone::Bad),
+                                }
+                            }
+                        });
+                    });
                 }
-                if tool(ui, &format!("Repair {} files", ln()), !busy && self.info.tag.is_some(), "Downloads the release again and puts back only the files that are broken or missing.") {
-                    self.repair(&ctx);
+                if !mods.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("A mod that is off gets .off added to its name, so the game skips it.").size(13.0).color(DIM));
                 }
-                if tool(ui, &format!("Reset {} settings", ln()), !busy && have, "Puts the F10 settings back to default. Your current settings are backed up first.") {
-                    self.reset_settings(&ctx);
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Copy bug report").clicked() {
-                        self.copy_report(&ctx);
-                    }
-                    if ui.button("Open logs").clicked() {
-                        c::open_path(&self.root().join("logs"));
-                    }
-                    ui.label(RichText::new("Versions, GPU, DLLs and the end of play.log, ready to paste into a GitHub issue.").size(13.0).color(DIM));
-                });
             });
             ui.add_space(20.0);
         });
     }
+
+    fn add_mods(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
+        let Some(files) = rfd::FileDialog::new().set_title("Choose the mod (.dll or .asi)").add_filter("Mods", &["dll", "asi"]).pick_files() else { return };
+        let mut added = 0;
+        for f in files {
+            let Some(name) = f.file_name() else { continue };
+            let to = dir.join(name);
+            if to.exists() {
+                let r = rfd::MessageDialog::new()
+                    .set_title("Hotwire")
+                    .set_description(format!("{} is already in the mods folder. Replace it?", name.to_string_lossy()))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if r != rfd::MessageDialogResult::Yes {
+                    continue;
+                }
+            }
+            match std::fs::create_dir_all(dir).and_then(|_| std::fs::copy(&f, &to)) {
+                Ok(_) => added += 1,
+                Err(e) => {
+                    set_status(&self.shared, ctx, format!("Couldn't add {}: {e}", name.to_string_lossy()), Tone::Bad);
+                    return;
+                }
+            }
+        }
+        if added > 0 {
+            set_status(&self.shared, ctx, format!("✓  Added {added} mod{}. It loads at the next start.", if added == 1 { "" } else { "s" }), Tone::Good);
+        }
+    }
+
+    // ---------- Port status
+    fn status_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let busy = self.busy();
+        let (port, loading) = {
+            let s = self.shared.lock().unwrap();
+            (s.port.clone(), s.port_loading)
+        };
+        let mut pick = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(860.0);
+            page_title(ui, "Port status", "How far each runner has got, from player test reports on Portwatch VI.");
+            ui.horizontal(|ui| {
+                if ui.link("portwatch-vi.xyz").clicked() {
+                    c::open_url(pw::SITE);
+                }
+                if ui.add_enabled(!loading, egui::Button::new(if loading { "Loading..." } else { "↻  Reload" })).clicked() {
+                    self.load_port(&ctx, true);
+                }
+            });
+            ui.add_space(10.0);
+            match &port {
+                None => {
+                    ui.label(RichText::new("Loading...").color(DIM));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Couldn't load Portwatch VI's data: {e}")).color(WARN));
+                }
+                Some(Ok(r)) => {
+                    let when = r.updated.get(..16).map(|s| s.replace('T', " ") + " UTC").unwrap_or_default();
+                    ui.label(RichText::new(format!("Updated {when}  ·  {} testers  ·  {} reports", r.testers, r.reports)).color(DIM));
+                    if !r.reference.is_empty() {
+                        ui.label(RichText::new(format!("Scores are measured on {}: on your PC they differ.", r.reference)).size(13.0).color(DIM));
+                    }
+                    ui.add_space(10.0);
+                    for (i, b) in r.ranked.iter().take(15).enumerate() {
+                        let ours = c::LAYERS.into_iter().find(|l| l.portwatch_key() == b.key);
+                        card_frame(ui, ours == Some(c::layer()), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("#{}", i + 1)).font(semi(18.0)).color(DIM));
+                                ui.label(RichText::new(&b.name).font(semi(17.0)));
+                                if let Some(l) = ours {
+                                    badge(ui, "In Hotwire", Badge::Ok);
+                                    if l != c::layer() && ui.add_enabled(!busy, egui::Button::new("Use")).clicked() {
+                                        pick = Some(l);
+                                    }
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:.1}", b.score)).font(semi(20.0)).color(ACCENT));
+                                });
+                            });
+                            let w = ui.available_width();
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 3.0, BORDER);
+                            let mut fill = rect;
+                            fill.set_width(rect.width() * (b.score / 100.0).clamp(0.0, 1.0) as f32);
+                            ui.painter().rect_filled(fill, 3.0, ACCENT);
+                            let mut facts = vec![b.reached.to_string()];
+                            if let Some(f) = b.fps {
+                                facts.push(format!("{f:.0} fps"));
+                            }
+                            if let Some(r) = b.render {
+                                facts.push(format!("picture {:.0}%", r * 100.0));
+                            }
+                            if let Some(v) = b.vram_gb {
+                                facts.push(format!("{v:.1} GB VRAM"));
+                            }
+                            facts.push(format!("{} testers", b.testers));
+                            if !b.vendors.is_empty() {
+                                facts.push(b.vendors.join(" / "));
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(facts.join("  ·  ")).size(13.0).color(DIM));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(repo) = &b.repo {
+                                        if ui.link("GitHub").clicked() {
+                                            c::open_url(&format!("https://github.com/{repo}"));
+                                        }
+                                    }
+                                    if ui.link("Report").clicked() {
+                                        c::open_url(&b.report_url());
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new("Ranked as on the site: builds that are being tested and have at least 10 reports with a screenshot or video.")
+                            .size(13.0)
+                            .color(DIM),
+                    );
+                }
+            }
+            ui.add_space(20.0);
+        });
+        if let Some(l) = pick {
+            self.switch_layer(&ctx, l);
+            if c::layer() == l {
+                self.page = Page::Home;
+            }
+        }
+    }
+
 }
 
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    card_frame(ui, false, |ui| {
+        if !title.is_empty() {
+            ui.label(RichText::new(title).font(semi(16.0)));
+            ui.add_space(6.0);
+        }
+        add(ui);
+    });
+}
+
+/// A card; `on` draws it with a pink edge (the runner in use).
+fn card_frame(ui: &mut egui::Ui, on: bool, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
         .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(if on { 1.5 } else { 1.0 }, if on { ACCENT } else { BORDER }))
         .corner_radius(14)
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).font(semi(16.0)));
-            ui.add_space(6.0);
             add(ui);
         });
+}
+
+fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).font(semi(26.0)));
+    ui.label(RichText::new(sub).color(DIM));
+    ui.add_space(12.0);
+}
+
+/// One sidebar entry; returns true when clicked.
+fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, on: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 36.0), egui::Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 8.0, Color32::from_rgb(44, 22, 34));
+        p.rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 8.0), Vec2::new(3.0, 20.0)), 2.0, ACCENT);
+    } else if r.hovered() {
+        p.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
+    }
+    p.text(rect.left_center() + Vec2::new(14.0, 0.0), egui::Align2::LEFT_CENTER, icon, FontId::proportional(15.0), if on { ACCENT } else { DIM });
+    p.text(rect.left_center() + Vec2::new(42.0, 0.0), egui::Align2::LEFT_CENTER, label, semi(14.5), if on { FG } else { Color32::from_rgb(200, 201, 208) });
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Release notes as headings and lines.
+fn notes_ui(ui: &mut egui::Ui, lines: &[(String, bool)]) {
+    for (line, head) in lines {
+        if line.is_empty() {
+            ui.add_space(4.0);
+        } else if *head {
+            ui.add_space(4.0);
+            ui.label(RichText::new(line).font(semi(15.0)).color(FG));
+        } else {
+            ui.label(RichText::new(line).size(13.5).color(DIM));
+        }
+    }
 }
 
 /// One row of the System card; returns the row's rectangle.
@@ -1612,7 +2265,8 @@ fn size_text(bytes: u64) -> String {
 fn watch_game(sh: &SharedRef, ctx: &egui::Context, mut child: std::process::Child, log: PathBuf) {
     let name = ln();
     sh.lock().unwrap().running = true;
-    set_status(sh, ctx, format!("{name} is running.  F10 settings · F9 overlay · Alt+Enter fullscreen"), Tone::Fg);
+    let text = if c::layer().hotwire_starts() { format!("{name} is running.  F10 settings · F9 overlay · Alt+Enter fullscreen") } else { format!("{name} is open. Hotwire waits until it closes.") };
+    set_status(sh, ctx, text, Tone::Fg);
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
     {
@@ -1634,6 +2288,8 @@ fn watch_game(sh: &SharedRef, ctx: &egui::Context, mut child: std::process::Chil
         sh.lock().unwrap().popup = Some((format!("{name} stopped with code {code}."), Some(log).filter(|l| l.is_file())));
         ctx.request_repaint();
     }
+    sh.lock().unwrap().game_ended = true;
+    ctx.request_repaint();
 }
 
 /// VODKA: downloads the runtime packages that aren't there yet (all of them on a new install).
@@ -1709,6 +2365,7 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
     {
         let mut s = sh.lock().unwrap();
         s.last_check = Some(Instant::now());
+        s.releases = rel_notes(&releases, ch);
         s.notes = Some(Notes {
             tag: found.release.tag_name.clone(),
             pre: found.release.is_test(),
@@ -1878,15 +2535,22 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if !self.started {
             self.started = true;
-            self.first_run();
-            self.offer_saves(&ctx);
-            self.check_self(&ctx, self.settings.auto_self);
-            if self.settings.auto_update || !self.info.have {
-                self.start_update(&ctx, false);
+            if let Some(cli) = self.cli.take() {
+                self.run_cli(&ctx, cli);
             } else {
-                set_status(&self.shared, &ctx, "Automatic update check is off.", Tone::Dim);
-                self.load_notes(&ctx);
+                self.first_run();
+                self.offer_saves(&ctx);
+                self.check_self(&ctx, self.settings.auto_self);
+                if self.settings.auto_update || !self.info.have {
+                    self.start_update(&ctx, false);
+                } else {
+                    set_status(&self.shared, &ctx, "Automatic update check is off.", Tone::Dim);
+                    self.load_notes(&ctx);
+                }
             }
+        }
+        if self.exit_on_close && std::mem::take(&mut self.shared.lock().unwrap().game_ended) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // Messages from worker threads. A dialog waits while the window is minimized: Windows
@@ -1894,7 +2558,7 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let (refresh, popup, off) = {
             let mut s = self.shared.lock().unwrap();
-            let popup = if minimized { None } else { s.popup.take() };
+            let popup = if minimized || self.exit_on_close { None } else { s.popup.take() };
             (std::mem::take(&mut s.refresh), popup, std::mem::take(&mut s.turn_off_auto))
         };
         if off {
@@ -1927,15 +2591,27 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_secs(30));
 
-        egui::Panel::top("header")
-            .exact_size(72.0)
-            .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin::symmetric(24, 0)).stroke(Stroke::new(1.0, BORDER)))
-            .show(ui, |ui| self.header(ui));
+        egui::Panel::left("nav")
+            .exact_size(212.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 18, 22)).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, BORDER)))
+            .show(ui, |ui| self.sidebar(ui));
 
-        if self.show_settings {
+        if self.page != Page::Home {
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 24, right: 24, top: 20, bottom: 0 }))
-                .show(ui, |ui| self.settings_page(ui));
+                .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 28, right: 24, top: 22, bottom: 0 }))
+                .show(ui, |ui| {
+                    // The status line, so what a page does shows there too.
+                    match self.page {
+                        Page::Runners => self.runners_page(ui),
+                        Page::Notes => self.notes_page(ui),
+                        Page::Status => self.status_page(ui),
+                        Page::Saves => self.saves_page(ui),
+                        Page::Mods => self.mods_page(ui),
+                        _ => self.settings_page(ui),
+                    }
+                });
         } else {
             egui::Panel::right("side")
                 .exact_size(372.0)
@@ -1967,8 +2643,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Hotwire")
-            .with_inner_size([1080.0, 780.0])
-            .with_min_inner_size([960.0, 760.0])
+            .with_inner_size([1240.0, 800.0])
+            .with_min_inner_size([1120.0, 760.0])
             .with_icon(app_icon()),
         ..Default::default()
     };
@@ -1988,13 +2664,22 @@ fn selftest() {
                 out.push_str(&line);
                 out.push('\n');
             }
-            c::set_layer(c::Layer::Vodka);
-            out.push_str(&match c::fetch_releases().map(|r| c::find_latest(&r, &c::VODKA_CHANNEL)) {
-                Ok(Some(f)) => format!("vodka -> {}  {}  {}\n", f.release.tag_name, f.asset.name, c::expected_hash(&f).unwrap_or_default()),
-                Ok(None) => "vodka -> none\n".into(),
-                Err(e) => format!("vodka -> ERROR {e}\n"),
-            });
-            c::set_layer(c::Layer::Larp);
+            for l in c::LAYERS.into_iter().filter(|l| *l != c::Layer::Larp) {
+                let ch = c::channel_for(l, "");
+                out.push_str(&match c::fetch_releases_for(l).map(|r| c::find_latest(&r, ch)) {
+                    Ok(Some(f)) => format!("{} -> {}  {}  {}\n", l.key(), f.release.tag_name, f.asset.name, c::expected_hash(&f).unwrap_or_default()),
+                    Ok(None) => format!("{} -> none\n", l.key()),
+                    Err(e) => format!("{} -> ERROR {e}\n", l.key()),
+                });
+            }
+            match pw::fetch() {
+                Ok(r) => {
+                    for (i, b) in r.ranked.iter().take(5).enumerate() {
+                        out.push_str(&format!("portwatch #{} {} {:.1} {}\n", i + 1, b.key, b.score, b.reached));
+                    }
+                }
+                Err(e) => out.push_str(&format!("portwatch ERROR {e}\n")),
+            }
             let g = c::gpu();
             out.push_str(&format!("gpu: {} / {}\n", g.name, g.driver));
             out.push_str(&match c::check_self_update() {

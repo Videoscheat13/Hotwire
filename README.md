@@ -1,6 +1,6 @@
 # Hotwire
 
-Hotwire is a launcher for [LARP](https://github.com/larpcity/larp) and [VODKA](https://github.com/skuza-oss/vodka). It keeps your layer up to date for your graphics card, starts the game with your settings, and fixes the common problems with one click.
+Hotwire is a launcher for [LARP](https://github.com/larpcity/larp) and the runners built on it or on VIctory: [Larp-AMD](https://github.com/iceboerg00/larp-amd), [VODKA](https://github.com/skuza-oss/vodka), [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) and [VIctory Bogdy](https://github.com/ByBogdy/victory-bogdy). It keeps your runner up to date for your graphics card, starts the game with your settings, shows how far each runner has got, and fixes the common problems with one click.
 
 ![Hotwire](docs/screenshot.png)
 
@@ -8,7 +8,7 @@ Hotwire is a launcher for [LARP](https://github.com/larpcity/larp) and [VODKA](h
 
 1. Download **Hotwire.exe** from the [latest release](https://github.com/Videoscheat13/Hotwire/releases/latest).
 2. Put it in any folder and run it. There is nothing to install, and it's one file.
-3. Pick your Larp folder (Hotwire finds an existing one by itself), or let Hotwire install LARP there. Want VODKA instead? See below.
+3. Pick your Larp folder (Hotwire finds an existing one by itself), or let Hotwire install LARP there. Want another runner? Open **Runners** in the sidebar.
 4. Under **Game**, pick the folder that holds `game_scarlett_master.exe`.
 5. Press **Play**.
 
@@ -22,20 +22,42 @@ The exe is built from the code in this repository. Every release lists the file'
 Get-FileHash .\Hotwire.exe
 ```
 
-### LARP or VODKA
+### Runners
 
-VODKA is skuza's fork of LARP, for NVIDIA RTX cards only. In **Settings → Layer**, pick LARP or VODKA. Each keeps its own folder, saves and settings, so you can switch back and forth. Hotwire installs, updates and starts the one you pick, and everything below works for both.
+Open **Runners** in the sidebar and press **Use** on the one you want. Hotwire suggests the best ones for your graphics card, and shows each one's version and Portwatch VI score. Each runner keeps its own folder, saves and settings, so you can switch back and forth.
+
+| Runner | Cards | Hotwire starts it |
+|---|---|---|
+| LARP | NVIDIA, AMD (separate builds, plus test builds) | yes, with your Play as settings |
+| Larp-AMD | AMD Radeon RX 6000 and newer, also NVIDIA and Intel | yes, with your Play as settings |
+| VODKA | NVIDIA RTX only | yes, with your Play as settings |
+| ReVIctory | AMD and NVIDIA | opens ReVIctory's own launcher |
+| VIctory Bogdy | AMD Radeon RX 6000 and newer (NVIDIA experimental) | runs its PLAY.cmd with your game folder (needs PowerShell 7, which it offers to install) |
 
 For VODKA, Hotwire also downloads the runtimes VODKA needs (Direct3D 12 Agility SDK, SDL3, DLSS, FSR, XeSS, Streamline and the MFG Unlocker) from their official sources, and checks each file's SHA-256 before it is used. Click the **Runtimes** row to see them. The first time you press Play, Windows may ask for admin permission once, so VODKA can set its NVIDIA driver profile.
 
+### Start from Steam or a shortcut
+
+```
+Hotwire.exe --play vodka --console x --exit-on-close
+```
+
+starts that runner straight away and closes Hotwire when the game ends. The runners are `larp`, `larp-amd`, `vodka`, `revictory` and `bogdy`; `--console s` or `x` picks the console for that start only. The runner you picked in Hotwire stays as it is.
+
+In Steam: **Games → Add a Non-Steam Game**, pick Hotwire.exe, and paste the options into its **Properties → Launch Options**. **Settings → Shortcut** copies the options for the runner you use, or puts a shortcut on your desktop.
+
 ## What it does
 
-- **Updates LARP or VODKA**: checks on startup and every 6 hours (you can turn this off), downloads the build for your card (for LARP: NVIDIA, AMD, or the newest test build), checks its SHA-256 and installs it. Your saves, settings, shader cache and mods are kept.
+- **Updates your runner**: checks on startup and every 6 hours (you can turn this off), downloads the build for your card (for LARP: NVIDIA, AMD, or the newest test build), checks its SHA-256 and installs it. Your saves, settings, shader cache and mods are kept.
 - **Backs up first**: the files an update replaces are saved, and **Restore previous version** puts them back.
 - **Updates itself**: Hotwire checks for a newer Hotwire too, and can install it by itself.
 - **Starts the game** as Xbox Series X or S, with the frame rate and intro video setting you pick.
 - **Shows what's there**: game folder, version, DLSS/FSR files (or VODKA's runtimes) and GPU driver. Click that row to see each file and add a missing one.
-- **Tools** (in Settings):
+- **Release notes**: what changed in the last releases of your runner.
+- **Port status**: how far each runner has got, from the player test reports on [Portwatch VI](https://portwatch-vi.xyz/): score, how far it gets, FPS and testers, with a link to each report.
+- **Saves**: your runner's saves, and the saves of your other runners, ready to copy over. Save files that get replaced are backed up first.
+- **Mods**: the `.dll` and `.asi` mods in your runner's `mods` folder. Add one, or turn one off without deleting it.
+- **Tools** (in Settings → Tools):
   - **NVIDIA shader heap fix**: run once, and again after a driver update.
   - **Clear shader cache**: for broken graphics or crashes after a driver or layer update.
   - **Repair files**: downloads the release again and puts back only the files that are broken or missing. For VODKA it checks the runtimes too.
@@ -46,7 +68,7 @@ Hotwire keeps its settings, downloads and backups in `%LOCALAPPDATA%\Hotwire`, s
 
 ## Problems
 
-[Open an issue](https://github.com/Videoscheat13/Hotwire/issues) and paste the bug report from **Settings → Tools → Copy bug report**. For problems with the game itself, use [LARP's issues](https://github.com/larpcity/larp/issues) or [VODKA's issues](https://github.com/skuza-oss/vodka/issues).
+[Open an issue](https://github.com/Videoscheat13/Hotwire/issues) and paste the bug report from **Settings → Tools → Copy bug report**. For problems with the game itself, use the issues of your runner: the **GitHub** button on the Runners page takes you there.
 
 ## Build
 
@@ -59,6 +81,6 @@ winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
 .\build.ps1
 ```
 
-`build.ps1` puts MinGW on the PATH, builds the release into `dist\Hotwire.exe` (and copies it to `-Out <path>` if given). `build.rs` gives the exe its icon and version with MinGW's `windres`. Tests: `cargo test --release` (with MinGW on the PATH). `Hotwire.exe --selftest` writes the release lookup (LARP and VODKA), GPU and the folders it finds to `selftest.txt`.
+`build.ps1` puts MinGW on the PATH, builds the release into `dist\Hotwire.exe` (and copies it to `-Out <path>` if given). `build.rs` gives the exe its icon and version with MinGW's `windres`. Tests: `cargo test --release` (with MinGW on the PATH). `Hotwire.exe --selftest` writes the release lookup (every runner), the Portwatch ranking, GPU and the folders it finds to `selftest.txt`.
 
 Written in Rust with [egui](https://github.com/emilk/egui). HTTPS uses Windows' own TLS (native-tls / SChannel), so nothing is compiled in C.

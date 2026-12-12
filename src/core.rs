@@ -25,88 +25,169 @@ fn err<E: ToString>(e: E) -> String {
     e.to_string()
 }
 
-// ------------------------------------------------------------------ layers
+// ------------------------------------------------------------------ runners
 
-/// The compatibility layer Hotwire installs and starts: LarpCity's LARP, or VODKA (a fork of it).
+/// A runner Hotwire installs, updates and starts. LARP and the runners built on it (Larp-AMD,
+/// VODKA) are started by Hotwire itself with the player's settings; ReVIctory and VIctory Bogdy
+/// come with their own launcher or start script, which Hotwire opens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Layer {
     Larp,
+    LarpAmd,
     Vodka,
+    ReVictory,
+    Bogdy,
 }
+
+/// How a runner is started, and which of Hotwire's tools fit it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// bin\larp.exe with bin\launch.ps1: LARP and Larp-AMD.
+    Larp,
+    /// vodka.exe with its runtimes.
+    Vodka,
+    /// Has its own launcher or start script: Hotwire installs, updates and opens it.
+    Own,
+}
+
+pub const LAYERS: [Layer; 5] = [Layer::Larp, Layer::LarpAmd, Layer::Vodka, Layer::ReVictory, Layer::Bogdy];
 
 static LAYER: AtomicU8 = AtomicU8::new(0);
 
-/// The layer chosen in Settings. Switching is only allowed while nothing is running.
+/// The runner chosen in Hotwire. Switching is only allowed while nothing is running.
 pub fn layer() -> Layer {
-    if LAYER.load(Ordering::Relaxed) == 1 { Layer::Vodka } else { Layer::Larp }
+    LAYERS.get(LAYER.load(Ordering::Relaxed) as usize).copied().unwrap_or(Layer::Larp)
 }
 
 pub fn set_layer(l: Layer) {
-    LAYER.store(if l == Layer::Vodka { 1 } else { 0 }, Ordering::Relaxed);
+    let i = LAYERS.iter().position(|x| *x == l).unwrap_or(0);
+    LAYER.store(i as u8, Ordering::Relaxed);
 }
 
 impl Layer {
     pub fn from_key(k: &str) -> Layer {
-        if k.eq_ignore_ascii_case("vodka") { Layer::Vodka } else { Layer::Larp }
+        LAYERS.iter().copied().find(|l| l.key().eq_ignore_ascii_case(k.trim())).unwrap_or(Layer::Larp)
     }
+    /// Its name in settings.ini and on the command line (--play).
     pub fn key(self) -> &'static str {
         match self {
             Layer::Larp => "larp",
+            Layer::LarpAmd => "larp-amd",
             Layer::Vodka => "vodka",
+            Layer::ReVictory => "revictory",
+            Layer::Bogdy => "bogdy",
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Layer::Larp => "LARP",
+            Layer::LarpAmd => "Larp-AMD",
             Layer::Vodka => "VODKA",
+            Layer::ReVictory => "ReVIctory",
+            Layer::Bogdy => "VIctory Bogdy",
         }
+    }
+    /// One line for the runner list.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Layer::Larp => "LarpCity's layer. NVIDIA and AMD builds, and test builds.",
+            Layer::LarpAmd => "A fork of LARP made for AMD Radeon RX 6000 and newer. Works on NVIDIA and Intel too.",
+            Layer::Vodka => "skuza's fork of LARP for NVIDIA RTX cards only. Hotwire adds its runtimes.",
+            Layer::ReVictory => "Built on VIctory, for AMD and NVIDIA. Opens its own launcher, with its own settings.",
+            Layer::Bogdy => "Built on VIctory, for AMD Radeon RX 6000 and newer (NVIDIA experimental). Needs PowerShell 7.",
+        }
+    }
+    /// Which cards it is meant for: shown on the runner list.
+    pub fn cards(self) -> &'static str {
+        match self {
+            Layer::Larp => "NVIDIA · AMD",
+            Layer::LarpAmd => "AMD · NVIDIA · Intel",
+            Layer::Vodka => "NVIDIA RTX only",
+            Layer::ReVictory => "AMD · NVIDIA",
+            Layer::Bogdy => "AMD (NVIDIA experimental)",
+        }
+    }
+    pub fn kind(self) -> Kind {
+        match self {
+            Layer::Larp | Layer::LarpAmd => Kind::Larp,
+            Layer::Vodka => Kind::Vodka,
+            Layer::ReVictory | Layer::Bogdy => Kind::Own,
+        }
+    }
+    /// Hotwire starts it with the Play as settings (console, frame rate, intro), and its saves,
+    /// cache and logs are in its folder.
+    pub fn hotwire_starts(self) -> bool {
+        self.kind() != Kind::Own
     }
     /// Where its releases are published.
     pub fn repo(self) -> &'static str {
         match self {
             Layer::Larp => "larpcity/larp",
+            Layer::LarpAmd => "iceboerg00/larp-amd",
             Layer::Vodka => "skuza-oss/vodka",
+            Layer::ReVictory => "ReTerryDavis/ReVIctory",
+            Layer::Bogdy => "ByBogdy/victory-bogdy",
+        }
+    }
+    /// Its key in Portwatch VI's data.
+    pub fn portwatch_key(self) -> &'static str {
+        match self {
+            Layer::Larp => "cnf",
+            Layer::LarpAmd => "larp-amd",
+            Layer::Vodka => "vodka",
+            Layer::ReVictory => "revictory",
+            Layer::Bogdy => "victory-bogdy",
         }
     }
     /// The folder name used when none was chosen.
     pub fn folder(self) -> &'static str {
         match self {
             Layer::Larp => "Larp",
+            Layer::LarpAmd => "Larp-AMD",
             Layer::Vodka => "VODKA",
+            Layer::ReVictory => "ReVIctory",
+            Layer::Bogdy => "VIctory-Bogdy",
         }
     }
-    /// The layer's program inside its folder.
+    /// The runner's program inside its folder.
     pub fn exe(self, root: &Path) -> PathBuf {
-        match self {
-            Layer::Larp => root.join("bin").join("larp.exe"),
-            Layer::Vodka => root.join("vodka.exe"),
-        }
+        root.join(self.exe_rel())
     }
     /// The exe as it is written in messages, relative to the folder.
     pub fn exe_rel(self) -> &'static str {
         match self {
-            Layer::Larp => "bin\\larp.exe",
+            Layer::Larp | Layer::LarpAmd => "bin\\larp.exe",
             Layer::Vodka => "vodka.exe",
+            Layer::ReVictory => "victory.exe",
+            Layer::Bogdy => "victory-amd.exe",
         }
     }
     /// Where the upscaler DLLs of `kind` (dlss, fsr) are.
     pub fn dll_dir(self, root: &Path, kind: &str) -> PathBuf {
-        match self {
-            Layer::Larp => root.join("bin").join(kind),
-            Layer::Vodka => root.join(kind),
+        match self.kind() {
+            Kind::Larp => root.join("bin").join(kind),
+            _ => root.join(kind),
         }
     }
     /// For a file path inside a downloaded package: the package's top folder, if this is the
-    /// layer's exe (bin\larp.exe, or vodka.exe).
+    /// runner's exe (bin\larp.exe, vodka.exe, victory.exe, victory-amd.exe).
     fn package_base(self, file: &Path) -> Option<PathBuf> {
         let name = file.file_name()?.to_string_lossy().to_string();
-        match self {
-            Layer::Larp => {
+        let parent = || file.parent().map(Path::to_path_buf).unwrap_or_default();
+        match self.kind() {
+            Kind::Larp => {
                 let in_bin = file.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
                 (name.eq_ignore_ascii_case("larp.exe") && in_bin).then(|| file.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default())
             }
-            Layer::Vodka => name.eq_ignore_ascii_case("vodka.exe").then(|| file.parent().map(Path::to_path_buf).unwrap_or_default()),
+            _ => {
+                let exe = self.exe_rel();
+                name.eq_ignore_ascii_case(exe).then(parent)
+            }
         }
+    }
+    /// The one build Hotwire installs for runners other than LARP (LARP has four: [`CHANNELS`]).
+    fn only_channel(self) -> Option<&'static Channel> {
+        OTHER_CHANNELS.iter().find(|c| c.layer == self)
     }
 }
 
@@ -115,25 +196,35 @@ impl Layer {
 pub struct Channel {
     pub key: &'static str,
     pub label: &'static str,
+    layer: Layer,
     amd: bool,
-    vodka: bool,
     pub pre: bool,
 }
 
+/// LARP's builds.
 pub const CHANNELS: [Channel; 4] = [
-    Channel { key: "nvidia", label: "NVIDIA (stable)", amd: false, vodka: false, pre: false },
-    Channel { key: "nvidia-test", label: "NVIDIA (newest test)", amd: false, vodka: false, pre: true },
-    Channel { key: "amd", label: "AMD Radeon (stable)", amd: true, vodka: false, pre: false },
-    Channel { key: "amd-test", label: "AMD Radeon (newest test)", amd: true, vodka: false, pre: true },
+    Channel { key: "nvidia", label: "NVIDIA (stable)", layer: Layer::Larp, amd: false, pre: false },
+    Channel { key: "nvidia-test", label: "NVIDIA (newest test)", layer: Layer::Larp, amd: false, pre: true },
+    Channel { key: "amd", label: "AMD Radeon (stable)", layer: Layer::Larp, amd: true, pre: false },
+    Channel { key: "amd-test", label: "AMD Radeon (newest test)", layer: Layer::Larp, amd: true, pre: true },
 ];
 
-/// VODKA has one build: NVIDIA RTX.
-pub const VODKA_CHANNEL: Channel = Channel { key: "vodka", label: "VODKA (NVIDIA RTX)", amd: false, vodka: true, pre: false };
+/// The other runners have one build each.
+pub const OTHER_CHANNELS: [Channel; 4] = [
+    Channel { key: "larp-amd", label: "Larp-AMD (stable)", layer: Layer::LarpAmd, amd: true, pre: false },
+    Channel { key: "vodka", label: "VODKA (NVIDIA RTX)", layer: Layer::Vodka, amd: false, pre: false },
+    Channel { key: "revictory", label: "ReVIctory (stable)", layer: Layer::ReVictory, amd: false, pre: false },
+    Channel { key: "bogdy", label: "VIctory Bogdy (stable)", layer: Layer::Bogdy, amd: true, pre: false },
+];
 
-/// The build to install: the chosen LARP channel, or VODKA's only build.
+/// The build to install: the chosen LARP channel, or the chosen runner's only build.
 pub fn channel(key: &str) -> &'static Channel {
-    if layer() == Layer::Vodka {
-        return &VODKA_CHANNEL;
+    channel_for(layer(), key)
+}
+
+pub fn channel_for(l: Layer, key: &str) -> &'static Channel {
+    if let Some(c) = l.only_channel() {
+        return c;
     }
     CHANNELS.iter().find(|c| c.key == key).unwrap_or(&CHANNELS[0])
 }
@@ -141,16 +232,20 @@ pub fn channel(key: &str) -> &'static Channel {
 impl Channel {
     fn matches(&self, asset: &str) -> bool {
         let a = asset.to_ascii_lowercase();
-        if self.vodka {
-            return a == "vodka-win64.zip";
-        }
-        if !a.starts_with("larp-v") {
-            return false;
-        }
-        if self.amd {
-            a.ends_with("-windows-amd-full.zip")
-        } else {
-            a.ends_with("-windows-full.zip") || a.ends_with("-windows-nvidia-full.zip")
+        match self.layer {
+            Layer::Vodka => a == "vodka-win64.zip",
+            Layer::LarpAmd => a.starts_with("larp-amd") && a.ends_with(".zip"),
+            Layer::ReVictory => a == "victory.exe",
+            Layer::Bogdy => a.starts_with("victory-bogdy-") && a.contains("-windows-x64") && a.ends_with(".zip"),
+            Layer::Larp => {
+                if !a.starts_with("larp-v") {
+                    false
+                } else if self.amd {
+                    a.ends_with("-windows-amd-full.zip")
+                } else {
+                    a.ends_with("-windows-full.zip") || a.ends_with("-windows-nvidia-full.zip")
+                }
+            }
         }
     }
 }
@@ -207,10 +302,10 @@ fn write_ini(path: &Path, m: &BTreeMap<String, String>) -> Res<()> {
 
 #[derive(Clone)]
 pub struct Settings {
-    /// "larp" or "vodka".
+    /// The chosen runner's key: "larp", "larp-amd", "vodka", "revictory" or "bogdy".
     pub layer: String,
-    pub larp_dir: Option<PathBuf>,
-    pub vodka_dir: Option<PathBuf>,
+    /// Each runner's folder, by its key.
+    pub dirs: BTreeMap<String, PathBuf>,
     pub channel: String,
     pub console: String,
     pub auto_update: bool,
@@ -219,6 +314,8 @@ pub struct Settings {
     pub ignored_save: String,
     /// Install new versions of Hotwire itself by itself.
     pub auto_self: bool,
+    /// While `--play` runs another runner: the runner to keep in settings.ini.
+    pub saved_layer: Option<String>,
 }
 
 impl Settings {
@@ -231,27 +328,27 @@ impl Settings {
         let get = |k: &str| m.get(k).filter(|v| !v.is_empty()).cloned();
         let layer = Layer::from_key(&get("layer").unwrap_or_default());
         set_layer(layer);
+        let dirs = LAYERS.iter().filter_map(|l| get(&Self::dir_key(*l)).map(|d| (l.key().to_string(), PathBuf::from(d)))).collect();
         Settings {
             layer: layer.key().into(),
-            larp_dir: get("larpDir").map(PathBuf::from),
-            vodka_dir: get("vodkaDir").map(PathBuf::from),
+            dirs,
             channel: get("channel").unwrap_or_else(|| detect_channel().to_string()),
             console: get("console").unwrap_or_else(|| "series-x".into()),
             auto_update: get("autoUpdate").map(|v| v != "0").unwrap_or(true),
             intro: get("intro").map(|v| v == "1").unwrap_or(false),
             ignored_save: get("ignoredSave").unwrap_or_default(),
             auto_self: get("autoUpdateHotwire").map(|v| v != "0").unwrap_or(true),
+            saved_layer: None,
         }
     }
 
     pub fn save(&self) {
         let mut m = BTreeMap::new();
-        m.insert("layer".into(), self.layer.clone());
-        if let Some(d) = &self.larp_dir {
-            m.insert("larpDir".into(), d.display().to_string());
-        }
-        if let Some(d) = &self.vodka_dir {
-            m.insert("vodkaDir".into(), d.display().to_string());
+        m.insert("layer".into(), self.saved_layer.clone().unwrap_or_else(|| self.layer.clone()));
+        for l in LAYERS {
+            if let Some(d) = self.dirs.get(l.key()) {
+                m.insert(Self::dir_key(l), d.display().to_string());
+            }
         }
         m.insert("channel".into(), self.channel.clone());
         m.insert("console".into(), self.console.clone());
@@ -269,21 +366,35 @@ impl Settings {
         Layer::from_key(&self.layer)
     }
 
-    /// The folder of the chosen layer.
-    pub fn dir(&self) -> &Option<PathBuf> {
-        if self.layer() == Layer::Vodka { &self.vodka_dir } else { &self.larp_dir }
-    }
-
-    pub fn set_dir(&mut self, d: PathBuf) {
-        if self.layer() == Layer::Vodka {
-            self.vodka_dir = Some(d);
-        } else {
-            self.larp_dir = Some(d);
+    /// The settings.ini key of a runner's folder (larpDir and vodkaDir as in Hotwire 1.1).
+    fn dir_key(l: Layer) -> String {
+        match l {
+            Layer::Larp => "larpDir".into(),
+            Layer::Vodka => "vodkaDir".into(),
+            _ => format!("dir.{}", l.key()),
         }
     }
 
+    /// The folder of the chosen runner, if one was chosen.
+    pub fn dir(&self) -> Option<&PathBuf> {
+        self.dir_of(self.layer())
+    }
+
+    pub fn dir_of(&self, l: Layer) -> Option<&PathBuf> {
+        self.dirs.get(l.key())
+    }
+
+    pub fn set_dir(&mut self, d: PathBuf) {
+        self.dirs.insert(self.layer.clone(), d);
+    }
+
     pub fn root(&self) -> PathBuf {
-        self.dir().clone().unwrap_or_else(default_root)
+        self.dir().cloned().unwrap_or_else(default_root)
+    }
+
+    /// A runner's folder, chosen or not.
+    pub fn root_of(&self, l: Layer) -> PathBuf {
+        self.dir_of(l).cloned().unwrap_or_else(|| exe_dir().join(l.folder()))
     }
 }
 
@@ -362,7 +473,23 @@ pub fn is_larp_folder(d: &Path) -> bool {
 }
 
 pub fn is_folder(l: Layer, d: &Path) -> bool {
-    l.exe(d).is_file()
+    if !l.exe(d).is_file() {
+        return false;
+    }
+    // LARP and Larp-AMD have the same layout: tell them apart.
+    match l {
+        Layer::Larp => !is_larp_amd(d),
+        Layer::LarpAmd => is_larp_amd(d),
+        _ => true,
+    }
+}
+
+/// A Larp-AMD folder: Hotwire wrote so when it installed it, or the package's BUILD.txt says so.
+fn is_larp_amd(d: &Path) -> bool {
+    match read_ini(&installed_file(d)).get("layer") {
+        Some(k) => k == Layer::LarpAmd.key(),
+        None => fs::read_to_string(d.join("BUILD.txt")).is_ok_and(|s| s.contains("larp-amd")),
+    }
 }
 
 /// Looks a few folders deep in the usual places for existing folders of the chosen layer.
@@ -373,7 +500,7 @@ pub fn find_existing_larp_folders() -> Vec<PathBuf> {
 /// Folders that can hold saves to copy in: LARP and VODKA folders, and the data folders VODKA's
 /// own launcher and vodka.exe use when started without Hotwire.
 pub fn find_save_sources() -> Vec<PathBuf> {
-    let mut v = find_folders(&[Layer::Larp, Layer::Vodka]);
+    let mut v = find_folders(&[Layer::Larp, Layer::LarpAmd, Layer::Vodka]);
     for (var, sub) in [("APPDATA", "app.skuza.vodka"), ("LOCALAPPDATA", "larp")] {
         if let Some(b) = std::env::var_os(var) {
             v.push(PathBuf::from(b).join(sub));
@@ -399,7 +526,7 @@ fn find_folders(layers: &[Layer]) -> Vec<PathBuf> {
     if let Some(b) = std::env::var_os("LOCALAPPDATA") {
         roots.push(PathBuf::from(b).join("Programs"));
     }
-    for n in ["VODKA", "Vodka"] {
+    for n in ["VODKA", "Vodka", "Larp-AMD", "ReVIctory", "VIctory-Bogdy"] {
         for letter in b'C'..=b'Z' {
             roots.push(PathBuf::from(format!("{}:\\{}", letter as char, n)));
         }
@@ -522,6 +649,14 @@ pub fn installed_tag(root: &Path) -> Option<String> {
     read_ini(&installed_file(root)).get("tag").filter(|t| !t.is_empty()).cloned()
 }
 
+/// The version of runner `l` installed in `root`.
+pub fn installed_tag_for(l: Layer, root: &Path) -> Option<String> {
+    if !is_folder(l, root) {
+        return None;
+    }
+    read_ini(&installed_file(root)).get("tag").filter(|t| !t.is_empty()).cloned()
+}
+
 /// Every run of exactly 64 hex digits in a text.
 fn hex64_runs(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -579,6 +714,17 @@ fn version_in_path(p: &Path) -> Option<String> {
 /// VODKA's releases list no exe hashes, so a VODKA folder Hotwire didn't install stays unknown
 /// until Hotwire updates it.
 pub fn identify_installed(root: &Path, releases: &[Release]) -> Option<String> {
+    if layer() == Layer::LarpAmd {
+        // BUILD.txt: "larp.exe built from github.com/iceboerg00/larp-amd, tag amd-4.6.1, ..."
+        let s = fs::read_to_string(root.join("BUILD.txt")).ok()?;
+        let tag = s.split(", ").find_map(|p| p.strip_prefix("tag "))?.trim().to_string();
+        releases.iter().any(|r| r.tag_name == tag).then_some(())?;
+        let mut m = BTreeMap::new();
+        m.insert("tag".to_string(), tag.clone());
+        m.insert("layer".to_string(), Layer::LarpAmd.key().to_string());
+        let _ = write_ini(&installed_file(root), &m);
+        return Some(tag);
+    }
     if layer() != Layer::Larp {
         return None;
     }
@@ -642,14 +788,29 @@ fn tls() -> ureq::tls::TlsConfig {
     ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build()
 }
 
+/// GET a text file over HTTPS (for Portwatch VI's data).
+pub fn http_get_text(url: &str) -> Res<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut resp = agent.get(url).header("User-Agent", UA).call().map_err(err)?;
+    resp.body_mut().with_config().limit(8 << 20).read_to_string().map_err(err)
+}
+
 pub fn fetch_releases() -> Res<Vec<Release>> {
+    fetch_releases_for(layer())
+}
+
+pub fn fetch_releases_for(l: Layer) -> Res<Vec<Release>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls())
         .timeout_global(Some(Duration::from_secs(25)))
         .build()
         .into();
     let mut resp = agent
-        .get(format!("https://api.github.com/repos/{}/releases?per_page=40", layer().repo()))
+        .get(format!("https://api.github.com/repos/{}/releases?per_page=40", l.repo()))
         .header("User-Agent", UA)
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -743,6 +904,14 @@ pub fn notes_lines(body: &str) -> Vec<(String, bool)> {
         }
         if t == "---" {
             continue;
+        }
+        // Tables: drop the |---|---| line and show the cells with dots between them.
+        if t.trim_start().starts_with('|') {
+            if t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
+                continue;
+            }
+            let cells: Vec<&str> = t.trim().trim_matches('|').split('|').map(str::trim).collect();
+            t = cells.join("  ·  ");
         }
         if let Some(x) = t.strip_prefix("> ").or_else(|| t.strip_prefix('>')) {
             t = x.to_string();
@@ -869,10 +1038,16 @@ pub fn install_from_zip(zip_path: &Path, root: &Path, new_tag: &str, sha: &str, 
     let work = zip_path.parent().ok_or("bad download path")?;
     let ex = work.join("x");
     let _ = fs::remove_dir_all(&ex);
-    let file = fs::File::open(zip_path).map_err(err)?;
-    zip::ZipArchive::new(file).map_err(err)?.extract(&ex).map_err(err)?;
-
     let l = layer();
+    if is_zip(zip_path) {
+        let file = fs::File::open(zip_path).map_err(err)?;
+        zip::ZipArchive::new(file).map_err(err)?.extract(&ex).map_err(err)?;
+    } else {
+        // A runner released as one exe (ReVIctory's victory.exe).
+        fs::create_dir_all(&ex).map_err(err)?;
+        fs::copy(zip_path, ex.join(zip_path.file_name().ok_or("bad download path")?)).map_err(err)?;
+    }
+
     let mut src = None;
     walk_find_base(l, &ex, &mut src);
     let src = src.ok_or_else(|| not_in_download(l))?;
@@ -923,8 +1098,13 @@ pub fn install_from_zip(zip_path: &Path, root: &Path, new_tag: &str, sha: &str, 
     let mut m = BTreeMap::new();
     m.insert("tag".to_string(), new_tag.to_string());
     m.insert("sha256".to_string(), sha.to_string());
+    m.insert("layer".to_string(), l.key().to_string());
     write_ini(&installed_file(root), &m)?;
     Ok(c.backed_up)
+}
+
+fn is_zip(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
 fn crc32_file(p: &Path) -> Option<u32> {
@@ -945,6 +1125,18 @@ fn crc32_file(p: &Path) -> Option<u32> {
 /// version and puts back only the ones that are missing or differ. The player's folders and
 /// settings (cache, data, logs, options.ini, ...) are left alone. Returns (files checked, files fixed).
 pub fn repair_from_zip(zip_path: &Path, root: &Path, mut progress: impl FnMut(usize, usize)) -> Res<(usize, Vec<String>)> {
+    if !is_zip(zip_path) {
+        // One exe: put it back if it differs.
+        let l = layer();
+        let to = l.exe(root);
+        let same = fs::metadata(&to).is_ok_and(|m| fs::metadata(zip_path).is_ok_and(|z| z.len() == m.len())) && sha256_file(&to).ok() == sha256_file(zip_path).ok();
+        progress(1, 1);
+        if same {
+            return Ok((1, Vec::new()));
+        }
+        fs::copy(zip_path, &to).map_err(|e| format!("{}: {e}", l.exe_rel()))?;
+        return Ok((1, vec![l.exe_rel().to_string()]));
+    }
     let file = fs::File::open(zip_path).map_err(err)?;
     let mut z = zip::ZipArchive::new(file).map_err(err)?;
     // The package's top folder: where bin\larp.exe (or vodka.exe) is.
@@ -1024,7 +1216,7 @@ pub fn restore_backup(root: &Path) -> Res<String> {
     let info = backup_info().ok_or("There is no backup.")?;
     let same = Path::new(info.larp_dir.trim_end_matches('\\')) == Path::new(root.display().to_string().trim_end_matches('\\'));
     if !same {
-        return Err(format!("The backup is of another Larp folder: {}", info.larp_dir));
+        return Err(format!("The backup is of another folder: {}", info.larp_dir));
     }
     let br = backup_root();
     if br.join("files").join(VODKA_SHADERS).is_dir() && root.join(VODKA_SHADERS).is_dir() {
@@ -1103,7 +1295,10 @@ pub fn cleanup_old_self() {
 }
 
 pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let s = s.trim().trim_start_matches(['v', 'V']);
+    let s = s.trim();
+    // Larp-AMD's tags: amd-4.6.1, and once v2026.12.06-amd-4.5.1.
+    let s = s.find("amd-").map(|i| &s[i + 4..]).unwrap_or(s);
+    let s = s.trim_start_matches(['v', 'V']);
     let core = s.split(['-', '+']).next()?;
     let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
@@ -1481,8 +1676,10 @@ pub fn set_option(root: &Path, key: &str, value: &str) -> Res<()> {
 /// version; older packages without it get larp.exe started directly.
 /// Returns the running process and the log it writes.
 pub fn start_game(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<(std::process::Child, PathBuf)> {
-    if layer() == Layer::Vodka {
-        return start_vodka(root, game, series_s, intro);
+    match layer().kind() {
+        Kind::Vodka => return start_vodka(root, game, series_s, intro),
+        Kind::Own => return start_own(root, game),
+        Kind::Larp => {}
     }
     let script = root.join("bin").join("launch.ps1");
     if script.is_file() {
@@ -1523,6 +1720,46 @@ pub fn start_game(root: &Path, game: &Path, series_s: bool, intro: bool) -> Res<
         .env("LARP_PROMPTS", "auto");
     let child = hidden(cmd.current_dir(root).stdout(out).stderr(errf)).spawn().map_err(err)?;
     Ok((child, log))
+}
+
+/// Opens a runner's own launcher (ReVIctory: victory.exe without arguments) or start script
+/// (VIctory Bogdy: PLAY.cmd with the game folder, in a console window, as its README says).
+/// Hotwire waits for it to close. Returns the process and a log, if the runner writes one Hotwire knows.
+fn start_own(root: &Path, game: &Path) -> Res<(std::process::Child, PathBuf)> {
+    let l = layer();
+    match l {
+        Layer::Bogdy => {
+            let script = root.join("PLAY.cmd");
+            if !script.is_file() {
+                return Err("PLAY.cmd is missing from the VIctory Bogdy folder. Use Repair in Settings.".into());
+            }
+            // PLAY.cmd keeps the game folder in game-folder.txt (and asks for it when it is missing);
+            // its PowerShell script also reads VICTORY_GAME_DIR. It offers to install PowerShell 7 itself.
+            if game.join(GAME_EXE).is_file() {
+                fs::write(root.join("game-folder.txt"), game.display().to_string()).map_err(err)?;
+            }
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let child = Command::new("cmd.exe")
+                .arg("/c")
+                .arg(&script)
+                .env("VICTORY_GAME_DIR", game)
+                .current_dir(root)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map_err(err)?;
+            Ok((child, logs_dir(l, root).join("play.log")))
+        }
+        _ => {
+            let exe = l.exe(root);
+            let child = Command::new(&exe).current_dir(root).spawn().map_err(|e| format!("{}: {e}", l.exe_rel()))?;
+            Ok((child, logs_dir(l, root).join("play.log")))
+        }
+    }
+}
+
+/// PowerShell 7 (pwsh.exe) is on the PATH.
+pub fn pwsh_installed() -> bool {
+    hidden(Command::new("where.exe").arg("pwsh")).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// Starts vodka.exe the way VODKA's own launcher does, with its defaults: the runtimes beside
@@ -1653,9 +1890,100 @@ fn run_elevated(exe: &Path, dir: &Path, args: &[&str]) -> Res<i32> {
 /// Returns the exit code (0 or 3 is fine, 1223 is cancelled).
 pub fn nvidia_heap_fix(root: &Path, mb: u32) -> Res<i32> {
     match layer() {
-        Layer::Larp => run_elevated(&Layer::Larp.exe(root), root, &["nv-profile", "--mb", &mb.to_string()]),
+        Layer::Larp | Layer::LarpAmd => run_elevated(&Layer::Larp.exe(root), root, &["nv-profile", "--mb", &mb.to_string()]),
         Layer::Vodka => run_elevated(&Layer::Vodka.exe(root), root, &["nvprofile"]),
+        l => Err(format!("{} sets this up in its own launcher.", l.name())),
     }
+}
+
+fn local_appdata() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Where a runner with its own launcher keeps its saves and settings.
+pub fn own_data_dir(l: Layer) -> PathBuf {
+    match l {
+        Layer::Bogdy => local_appdata().join("VIctoryBogdy").join("data"),
+        _ => local_appdata().join("revictory"),
+    }
+}
+
+/// The runner's log folder.
+pub fn logs_dir(l: Layer, root: &Path) -> PathBuf {
+    match l {
+        Layer::Bogdy => local_appdata().join("VIctoryBogdy").join("logs"),
+        Layer::ReVictory => local_appdata().join("revictory"),
+        _ => root.join("logs"),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Mod {
+    /// The file name as it is now, with .off if turned off.
+    pub file: String,
+    /// The name without .off.
+    pub name: String,
+    pub size: u64,
+    pub on: bool,
+}
+
+/// The .dll and .asi files in a mods folder; turned-off ones end in .off.
+pub fn list_mods(dir: &Path) -> Vec<Mod> {
+    let mut out: Vec<Mod> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().to_string();
+            let lower = file.to_ascii_lowercase();
+            let (name, on) = match lower.strip_suffix(".off") {
+                Some(_) => (file[..file.len() - 4].to_string(), false),
+                None => (file.clone(), true),
+            };
+            let n = name.to_ascii_lowercase();
+            (n.ends_with(".dll") || n.ends_with(".asi")).then(|| Mod { size: e.metadata().map(|m| m.len()).unwrap_or(0), file, name, on })
+        })
+        .collect();
+    out.sort_by_key(|m| m.name.to_ascii_lowercase());
+    out
+}
+
+/// Turns a mod off (adds .off) or back on.
+pub fn toggle_mod(dir: &Path, m: &Mod) -> Res<()> {
+    let to = if m.on { format!("{}.off", m.name) } else { m.name.clone() };
+    if dir.join(&to).exists() {
+        return Err(format!("{to} is already there"));
+    }
+    fs::rename(dir.join(&m.file), dir.join(&to)).map_err(err)
+}
+
+/// A desktop shortcut that starts this Hotwire with `args`. Returns its path.
+pub fn create_shortcut(name: &str, args: &str) -> Res<PathBuf> {
+    let exe = std::env::current_exe().map_err(err)?;
+    let clean: String = name.chars().filter(|c| !r#"\/:*?"<>|"#.contains(*c)).collect();
+    let desk = hidden(Command::new("powershell.exe").args(["-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"]))
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or("Couldn't find the desktop folder")?;
+    let lnk = desk.join(format!("{clean}.lnk"));
+    let q = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
+        q(&lnk.display().to_string()),
+        q(&exe.display().to_string()),
+        q(args),
+        q(&exe.parent().unwrap_or(Path::new(".")).display().to_string()),
+        q(&exe.display().to_string()),
+    );
+    let st = hidden(Command::new("powershell.exe").args(["-NoProfile", "-Command", &script])).status().map_err(err)?;
+    if !st.success() || !lnk.is_file() {
+        return Err("PowerShell couldn't write the shortcut".into());
+    }
+    Ok(lnk)
 }
 
 pub fn open_path(p: &Path) {
@@ -1724,6 +2052,13 @@ mod tests {
     }
 
     #[test]
+    fn notes_tables() {
+        let l = notes_lines("| Zone | V2.0 |\n| --- | :---: |\n| Light | 27.6 |");
+        let texts: Vec<&str> = l.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(texts, ["Zone  ·  V2.0", "Light  ·  27.6"]);
+    }
+
+    #[test]
     fn notes_cleanup() {
         let n = notes_lines("## LARP `v1` **bold** [link](http://x)\n\n- item\n### Thank you\nnames");
         assert_eq!(n[0], ("LARP v1 bold link".to_string(), true));
@@ -1738,10 +2073,27 @@ mod tests {
         assert!(!CHANNELS[0].matches("larp-v1.2.3-windows-UPDATE.zip"));
         assert!(!channel("nvidia-test").matches("larp-v1.2.6-linux-rc.2-linux-FULL.zip"));
         assert!(channel("amd").matches("larp-v1.2.3-amd.2-windows-amd-FULL.zip"));
-        assert!(VODKA_CHANNEL.matches("vodka-win64.zip"));
-        assert!(!VODKA_CHANNEL.matches("VODKA-Setup.exe"));
-        assert!(!VODKA_CHANNEL.matches("SHA256SUMS.txt"));
+        let ch = |l: Layer| channel_for(l, "nvidia");
+        assert!(ch(Layer::Vodka).matches("vodka-win64.zip"));
+        assert!(!ch(Layer::Vodka).matches("VODKA-Setup.exe"));
+        assert!(!ch(Layer::Vodka).matches("SHA256SUMS.txt"));
         assert!(!CHANNELS[0].matches("vodka-win64.zip"));
+        assert!(ch(Layer::LarpAmd).matches("larp-amd-4.6.1.zip"));
+        assert!(ch(Layer::LarpAmd).matches("larp-amd-fix-4.5.1.zip"));
+        assert!(!ch(Layer::LarpAmd).matches("larp.exe"));
+        assert!(!CHANNELS[2].matches("larp-amd-4.6.1.zip"));
+        assert!(ch(Layer::ReVictory).matches("victory.exe"));
+        assert!(!ch(Layer::ReVictory).matches("victory.pdb"));
+        assert!(ch(Layer::Bogdy).matches("victory-bogdy-v2.1.0-windows-x64-x86-64-v3.zip"));
+        assert!(!ch(Layer::Bogdy).matches("victory-amd.exe"));
+        assert!(!ch(Layer::Bogdy).matches("SHA256SUMS.txt"));
+        assert_eq!(ch(Layer::Larp).key, "nvidia");
+        for l in LAYERS {
+            assert_eq!(Layer::from_key(l.key()), l);
+        }
+        assert_eq!(parse_version("amd-4.6.1"), Some((4, 6, 1)));
+        assert_eq!(parse_version("v2026.12.06-amd-4.5.1"), Some((4, 5, 1)));
+        assert_eq!(parse_version("v1.3.1-rc.4"), Some((1, 3, 1)));
     }
 
     #[test]
@@ -1752,6 +2104,11 @@ mod tests {
         assert_eq!(v.package_base(Path::new("vodka-win64/vodka-launcher.exe")), None);
         assert_eq!(Layer::Larp.package_base(Path::new("Larp/bin/larp.exe")), Some(PathBuf::from("Larp")));
         assert_eq!(Layer::Larp.package_base(Path::new("vodka.exe")), None);
+        assert_eq!(Layer::LarpAmd.package_base(Path::new("bin/larp.exe")), Some(PathBuf::new()));
+        assert_eq!(Layer::ReVictory.package_base(Path::new("victory.exe")), Some(PathBuf::new()));
+        assert_eq!(Layer::Bogdy.package_base(Path::new("victory-amd.exe")), Some(PathBuf::new()));
+        assert_eq!(Layer::Bogdy.package_base(Path::new("scripts/PLAY_AMD.ps1")), None);
+        assert_eq!(Layer::Bogdy.dll_dir(Path::new("B"), "fsr"), PathBuf::from("B").join("fsr"));
         assert_eq!(v.dll_dir(Path::new("V"), "dlss"), PathBuf::from("V").join("dlss"));
         assert_eq!(Layer::from_key("VODKA"), v);
         assert_eq!(Layer::from_key(""), Layer::Larp);
@@ -1762,6 +2119,14 @@ mod tests {
         assert!(!is_folder(v, &d));
         fs::write(d.join("vodka.exe"), "x").unwrap();
         assert!(is_folder(v, &d) && !is_folder(Layer::Larp, &d));
+        // LARP and Larp-AMD share a layout: BUILD.txt or Hotwire's own note tells them apart.
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::write(d.join("bin").join("larp.exe"), "x").unwrap();
+        assert!(is_folder(Layer::Larp, &d) && !is_folder(Layer::LarpAmd, &d));
+        fs::write(d.join("BUILD.txt"), "larp.exe built from github.com/iceboerg00/larp-amd, tag amd-4.6.1, commit 42f2cf5").unwrap();
+        assert!(is_folder(Layer::LarpAmd, &d) && !is_folder(Layer::Larp, &d));
+        fs::write(installed_file(&d), "tag=v1.3.1\r\nlayer=larp\r\n").unwrap();
+        assert!(is_folder(Layer::Larp, &d) && !is_folder(Layer::LarpAmd, &d));
 
         let ini = d.join("RTX40MFG-UI.ini");
         mark_mfg_menu_seen(&ini);

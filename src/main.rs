@@ -814,6 +814,7 @@ impl App {
             text = text.replace(&home, "%USERPROFILE%");
         }
         ctx.copy_text(text);
+        self.show_settings = false;
         set_status(&self.shared, ctx, "✓  Bug report copied: paste it into a GitHub issue.", Tone::Good);
     }
 
@@ -1328,7 +1329,7 @@ impl App {
                 if tool(ui, "Clear shader cache", !busy && have, "Fixes broken graphics or crashes after a driver or LARP update. The next start builds the cache again.") {
                     self.clear_cache(&ctx);
                 }
-                if tool(ui, "Repair LARP files", !busy && self.info.tag.is_some(), "Checks every file against the release and downloads only the broken or missing ones.") {
+                if tool(ui, "Repair LARP files", !busy && self.info.tag.is_some(), "Downloads the release again and puts back only the files that are broken or missing.") {
                     self.repair(&ctx);
                 }
                 if tool(ui, "Reset LARP settings", !busy && have, "Puts the F10 settings back to default. Your current settings are backed up first.") {

@@ -1,0 +1,106 @@
+# Every push and pull request: tests and builds Hotwire.exe (download it from the run's artifacts).
+# Push to main: if the version in Cargo.toml has no release yet, also creates the release vX.Y.Z
+# with Hotwire.exe attached, which every Hotwire then installs by itself. So to release:
+#   1. Raise `version` in Cargo.toml (e.g. 1.2.1 -> 1.3.0). Hotwire only updates to a higher version.
+#   2. Push to main. Or run this workflow by hand (Actions > Build > Run workflow) to give release notes.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes (only used if this version isn't released yet)
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # MinGW-w64 for dlltool/as (rustc) and windres (build.rs).
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on the PATH
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Collect Hotwire.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\hotwire.exe dist\Hotwire.exe
+          Get-FileHash dist\Hotwire.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hotwire
+          path: dist/Hotwire.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released; raise the version in Cargo.toml to release." >> "$GITHUB_STEP_SUMMARY"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.exists == 'false'
+        with:
+          name: Hotwire
+          path: dist
+
+      - name: Create the release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          [ -n "$NOTES" ] || NOTES="Hotwire $TAG"
+          gh release create "$TAG" dist/Hotwire.exe --target "$GITHUB_SHA" --title "Hotwire $TAG" --notes "$NOTES"
+          echo "Released $TAG" >> "$GITHUB_STEP_SUMMARY"

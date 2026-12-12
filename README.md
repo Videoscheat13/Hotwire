@@ -8,7 +8,7 @@ Hotwire is a launcher for [LARP](https://github.com/larpcity/larp) and the runne
 
 1. Download **Hotwire.exe** from the [latest release](https://github.com/Videoscheat13/Hotwire/releases/latest).
 2. Put it in any folder and run it. There is nothing to install, and it's one file.
-3. Pick your Larp folder (Hotwire finds an existing one by itself), or let Hotwire install LARP there. Want another runner? Open **Runners** in the sidebar.
+3. Pick your runner. The first time, Hotwire asks which one you want and suggests the best ones for your graphics card. It also shows the runners already on your PC, so you can keep using one of those. Nothing is downloaded before you pick, and you can add or switch runners later on the **Runners** page.
 4. Under **Game**, pick the folder that holds `game_scarlett_master.exe`.
 5. Press **Play**.
 

@@ -263,6 +263,11 @@ pub fn default_root() -> PathBuf {
     exe_dir().join(layer().folder())
 }
 
+/// Where Hotwire installs runner `l` when no folder is chosen: beside Hotwire.exe.
+pub fn default_root_of(l: Layer) -> PathBuf {
+    exe_dir().join(l.folder())
+}
+
 /// %LOCALAPPDATA%\Hotwire: Hotwire's settings, downloads and backups, so only Hotwire.exe
 /// sits in the folder it is started from.
 pub fn app_dir() -> PathBuf {
@@ -316,6 +321,8 @@ pub struct Settings {
     pub auto_self: bool,
     /// While `--play` runs another runner: the runner to keep in settings.ini.
     pub saved_layer: Option<String>,
+    /// Hotwire has never been set up on this PC (there is no settings.ini yet).
+    pub first: bool,
 }
 
 impl Settings {
@@ -324,6 +331,7 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        let first = !Self::file().is_file();
         let m = read_ini(&Self::file());
         let get = |k: &str| m.get(k).filter(|v| !v.is_empty()).cloned();
         let layer = Layer::from_key(&get("layer").unwrap_or_default());
@@ -339,6 +347,7 @@ impl Settings {
             ignored_save: get("ignoredSave").unwrap_or_default(),
             auto_self: get("autoUpdateHotwire").map(|v| v != "0").unwrap_or(true),
             saved_layer: None,
+            first,
         }
     }
 
@@ -495,6 +504,11 @@ fn is_larp_amd(d: &Path) -> bool {
 /// Looks a few folders deep in the usual places for existing folders of the chosen layer.
 pub fn find_existing_larp_folders() -> Vec<PathBuf> {
     find_folders(&[layer()])
+}
+
+/// Every runner folder on this PC that Hotwire can find, with its runner, newest first.
+pub fn find_runner_folders() -> Vec<(Layer, PathBuf)> {
+    find_folders(&LAYERS).into_iter().filter_map(|d| LAYERS.into_iter().find(|l| is_folder(*l, &d)).map(|l| (l, d))).collect()
 }
 
 /// Folders that can hold saves to copy in: LARP and VODKA folders, and the data folders VODKA's

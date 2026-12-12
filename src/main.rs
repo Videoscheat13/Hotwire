@@ -164,6 +164,8 @@ struct Shared {
     port_loading: bool,
     /// The game Hotwire started has closed (for --exit-on-close).
     game_ended: bool,
+    /// For the welcome page: the runner folders already on this PC (None while searching).
+    found: Option<Vec<(c::Layer, PathBuf)>>,
 }
 
 #[derive(Clone)]
@@ -192,6 +194,8 @@ fn rel_notes(releases: &[c::Release], ch: &c::Channel) -> Vec<RelNote> {
 /// The pages in the sidebar.
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    /// The first start: pick a runner before anything is downloaded.
+    Welcome,
     Home,
     Runners,
     Notes,
@@ -1760,13 +1764,133 @@ impl App {
         }
     }
 
+    // ---------- Welcome (first start)
+    fn welcome_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let (gpu, port, found) = {
+            let s = self.shared.lock().unwrap();
+            (s.gpu.clone(), s.port.clone(), s.found.clone())
+        };
+        let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        let suggested = suggested_for(amd_only);
+        let mut pick: Option<(c::Layer, Option<PathBuf>)> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(900.0);
+            ui.label(RichText::new("Welcome to Hotwire").font(black(34.0)).color(ACCENT));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Which runner do you want to play with?").font(semi(20.0)));
+            ui.label(
+                RichText::new("Hotwire downloads the one you pick, keeps it up to date and starts the game with it. You can add or switch runners later, on the Runners page.")
+                    .color(DIM),
+            );
+            ui.add_space(6.0);
+            let gpu_line = match &gpu {
+                Some(g) => format!("Your graphics card: {}. Best for it: {}.", g.name, suggested.iter().map(|l| l.name()).collect::<Vec<_>>().join(", ")),
+                None => "Looking at your graphics card...".into(),
+            };
+            ui.label(RichText::new(gpu_line).color(FG));
+            ui.add_space(14.0);
+            let mut order: Vec<c::Layer> = suggested.to_vec();
+            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l)));
+            for (i, l) in order.into_iter().enumerate() {
+                let here: Vec<PathBuf> = found.as_ref().map(|f| f.iter().filter(|(fl, _)| *fl == l).map(|(_, d)| d.clone()).collect()).unwrap_or_default();
+                card_frame(ui, i == 0 && gpu.is_some(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(l.name()).font(semi(18.0)));
+                        ui.label(RichText::new(l.cards()).size(13.0).color(DIM));
+                        if gpu.is_some() && i == 0 {
+                            badge(ui, "Best for your card", Badge::Ok);
+                        } else if suggested.contains(&l) {
+                            badge(ui, "Suggested", Badge::Wait);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let main = if here.is_empty() { "Install" } else { "Use it" };
+                            let b = egui::Button::new(RichText::new(main).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
+                            if ui.add(b).on_hover_text(if here.is_empty() { format!("Downloads {} into {}", l.name(), c::default_root_of(l).display()) } else { format!("Uses the {} folder Hotwire found", l.name()) }).clicked() {
+                                pick = Some((l, Some(here.first().cloned().unwrap_or_else(|| c::default_root_of(l)))));
+                            }
+                            if ui.button("Other folder...").on_hover_text(format!("Pick your own {} folder, or an empty folder to install it into", l.name())).clicked() {
+                                pick = Some((l, None));
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(l.blurb()).color(DIM));
+                    if let Some(d) = here.first() {
+                        ui.label(RichText::new(format!("Already on this PC: {}", d.display())).size(13.0).color(GOOD));
+                    }
+                    if let Some(Ok(r)) = &port {
+                        if let Some((n, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
+                            ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, b.score, b.reached, b.testers)).size(13.0).color(DIM));
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            if found.is_none() {
+                ui.label(RichText::new("Looking for runners that are already on this PC...").size(13.0).color(DIM));
+            }
+            ui.add_space(20.0);
+        });
+        if let Some((l, dir)) = pick {
+            self.welcome_pick(&ctx, l, dir);
+        }
+    }
+
+    /// The first runner: with `dir` None, the player picks the folder.
+    fn welcome_pick(&mut self, ctx: &egui::Context, l: c::Layer, dir: Option<PathBuf>) {
+        let gpu = self.shared.lock().unwrap().gpu.clone();
+        let warn = match l {
+            c::Layer::Vodka if gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia) => Some("VODKA supports NVIDIA RTX cards only, and this PC has an AMD card: VODKA says AMD cards often crash."),
+            c::Layer::Bogdy if gpu.as_ref().is_some_and(|g| g.nvidia && !g.amd) => Some("VIctory Bogdy is made for AMD Radeon cards: on NVIDIA it is still experimental."),
+            _ => None,
+        };
+        if let Some(w) = warn {
+            let r = rfd::MessageDialog::new()
+                .set_title("Hotwire")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!("{w}\n\nUse {} anyway?", l.name()))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if r != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
+        let dir = match dir {
+            Some(d) => d,
+            None => {
+                let Some(mut d) = rfd::FileDialog::new()
+                    .set_title(format!("Choose your {0} folder, or an empty folder to install {0} into (outside the game folder)", l.name()))
+                    .pick_folder()
+                else {
+                    return;
+                };
+                if !c::is_folder(l, &d) && c::is_folder(l, &d.join(l.folder())) {
+                    d = d.join(l.folder());
+                }
+                d
+            }
+        };
+        self.settings.layer = l.key().into();
+        c::set_layer(l);
+        self.settings.set_dir(dir);
+        self.settings.first = false;
+        self.settings.save();
+        self.page = Page::Home;
+        self.refresh_info();
+        if l == c::Layer::Bogdy && !c::pwsh_installed() {
+            set_status(&self.shared, ctx, "VIctory Bogdy needs PowerShell 7: its start script offers to install it.", Tone::Warn);
+        }
+        self.offer_saves(ctx);
+        self.start_update(ctx, false);
+    }
+
     // ---------- Runners
     fn runners_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let busy = self.busy();
         let gpu = self.shared.lock().unwrap().gpu.clone();
         let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
-        let suggested: [c::Layer; 3] = if amd_only { [c::Layer::LarpAmd, c::Layer::Larp, c::Layer::Bogdy] } else { [c::Layer::Vodka, c::Layer::Larp, c::Layer::LarpAmd] };
+        let suggested = suggested_for(amd_only);
         let port = self.shared.lock().unwrap().port.clone();
         let mut pick = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2199,6 +2323,15 @@ fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(12.0);
 }
 
+/// The runners that suit the graphics card best, best first (by Portwatch VI's scores).
+fn suggested_for(amd_only: bool) -> [c::Layer; 3] {
+    if amd_only {
+        [c::Layer::LarpAmd, c::Layer::Larp, c::Layer::Bogdy]
+    } else {
+        [c::Layer::Vodka, c::Layer::Larp, c::Layer::LarpAmd]
+    }
+}
+
 /// One sidebar entry; returns true when clicked.
 fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, on: bool) -> bool {
     let w = ui.available_width();
@@ -2537,6 +2670,17 @@ impl eframe::App for App {
             self.started = true;
             if let Some(cli) = self.cli.take() {
                 self.run_cli(&ctx, cli);
+            } else if self.settings.first {
+                // Nothing is downloaded until the player has picked a runner.
+                self.page = Page::Welcome;
+                self.check_self(&ctx, self.settings.auto_self);
+                self.load_port(&ctx, false);
+                let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+                thread::spawn(move || {
+                    let found = c::find_runner_folders();
+                    sh.lock().unwrap().found = Some(found);
+                    ctx2.request_repaint();
+                });
             } else {
                 self.first_run();
                 self.offer_saves(&ctx);
@@ -2586,11 +2730,17 @@ impl eframe::App for App {
         if self.last_self.elapsed() > Duration::from_secs(6 * 3600) {
             self.check_self(&ctx, self.settings.auto_self);
         }
-        if self.settings.auto_update && self.last_auto.elapsed() > Duration::from_secs(6 * 3600) && !self.busy() {
+        if self.settings.auto_update && self.page != Page::Welcome && self.last_auto.elapsed() > Duration::from_secs(6 * 3600) && !self.busy() {
             self.start_update(&ctx, false);
         }
         ctx.request_repaint_after(Duration::from_secs(30));
 
+        if self.page == Page::Welcome {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 40, right: 40, top: 28, bottom: 0 }))
+                .show(ui, |ui| ui.push_id("welcome", |ui| self.welcome_page(ui)).inner);
+            return;
+        }
         egui::Panel::left("nav")
             .exact_size(212.0)
             .resizable(false)
@@ -2603,14 +2753,16 @@ impl eframe::App for App {
                 .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 28, right: 24, top: 22, bottom: 0 }))
                 .show(ui, |ui| {
                     // The status line, so what a page does shows there too.
-                    match self.page {
+                    // Each page keeps its own scroll position.
+                    let page = self.page as u8;
+                    ui.push_id(("page", page), |ui| match self.page {
                         Page::Runners => self.runners_page(ui),
                         Page::Notes => self.notes_page(ui),
                         Page::Status => self.status_page(ui),
                         Page::Saves => self.saves_page(ui),
                         Page::Mods => self.mods_page(ui),
                         _ => self.settings_page(ui),
-                    }
+                    });
                 });
         } else {
             egui::Panel::right("side")

@@ -349,6 +349,8 @@ struct App {
     started: bool,
     last_auto: Instant,
     last_self: Instant,
+    /// Asked GitHub which runners are still there (once, for the Welcome and Runners pages).
+    asked_runners: bool,
 }
 
 impl App {
@@ -381,11 +383,28 @@ impl App {
             started: false,
             last_auto: Instant::now(),
             last_self: Instant::now(),
+            asked_runners: false,
         }
     }
 
     fn root(&self) -> PathBuf {
         self.settings.root()
+    }
+
+    /// Once per session, in the background: which runners' repositories GitHub still has.
+    fn ask_runners(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.asked_runners, true) {
+            return;
+        }
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            for l in c::LAYERS {
+                if !c::is_checked(l) {
+                    c::check_available(l);
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn refresh_info(&mut self) {
@@ -1220,7 +1239,11 @@ impl App {
                     install_now = r.clicked() && !busy && !running;
                 }
                 LarpState::Failed => {
-                    badge(ui, "Couldn't check", Badge::Warn).on_hover_text("The last update check didn't finish: see the line below");
+                    if c::is_gone(c::layer()) {
+                        badge(ui, "No updates", Badge::Warn).on_hover_text(c::gone_text(c::layer()));
+                    } else {
+                        badge(ui, "Couldn't check", Badge::Warn).on_hover_text("The last update check didn't finish: see the line below");
+                    }
                 }
                 _ => {}
             }
@@ -1771,6 +1794,7 @@ impl App {
             (s.gpu.clone(), s.port.clone(), s.found.clone())
         };
         let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        self.ask_runners(&ctx);
         let suggested = suggested_for(amd_only);
         let mut pick: Option<(c::Layer, Option<PathBuf>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1790,19 +1814,35 @@ impl App {
             ui.label(RichText::new(gpu_line).color(FG));
             ui.add_space(14.0);
             let mut order: Vec<c::Layer> = suggested.to_vec();
-            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l)));
+            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l) && !c::is_gone(*l)));
+            order.extend(c::LAYERS.into_iter().filter(|l| c::is_gone(*l)));
             for (i, l) in order.into_iter().enumerate() {
                 let here: Vec<PathBuf> = found.as_ref().map(|f| f.iter().filter(|(fl, _)| *fl == l).map(|(_, d)| d.clone()).collect()).unwrap_or_default();
                 card_frame(ui, i == 0 && gpu.is_some(), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(l.name()).font(semi(18.0)));
                         ui.label(RichText::new(l.cards()).size(13.0).color(DIM));
-                        if gpu.is_some() && i == 0 {
+                        let gone = c::is_gone(l);
+                        if gone {
+                            badge(ui, "Not on GitHub any more", Badge::Warn);
+                        } else if gpu.is_some() && i == 0 {
                             badge(ui, "Best for your card", Badge::Ok);
                         } else if suggested.contains(&l) {
                             badge(ui, "Suggested", Badge::Wait);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if gone {
+                                if !here.is_empty() {
+                                    let b = egui::Button::new(RichText::new("Use it").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
+                                    if ui.add(b).on_hover_text(format!("Plays the {} you have. It can't be updated.", l.name())).clicked() {
+                                        pick = Some((l, here.first().cloned()));
+                                    }
+                                }
+                                if ui.button("Other folder...").on_hover_text(format!("Pick a {} folder you already have", l.name())).clicked() {
+                                    pick = Some((l, None));
+                                }
+                                return;
+                            }
                             let main = if here.is_empty() { "Install" } else { "Use it" };
                             let b = egui::Button::new(RichText::new(main).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
                             if ui.add(b).on_hover_text(if here.is_empty() { format!("Downloads {} into {}", l.name(), c::default_root_of(l).display()) } else { format!("Uses the {} folder Hotwire found", l.name()) }).clicked() {
@@ -1813,7 +1853,11 @@ impl App {
                             }
                         });
                     });
-                    ui.label(RichText::new(l.blurb()).color(DIM));
+                    if c::is_gone(l) {
+                        ui.label(RichText::new(format!("{} Hotwire can't download it. A copy you already have still plays.", c::gone_text(l))).color(WARN));
+                    } else {
+                        ui.label(RichText::new(l.blurb()).color(DIM));
+                    }
                     if let Some(d) = here.first() {
                         ui.label(RichText::new(format!("Already on this PC: {}", d.display())).size(13.0).color(GOOD));
                     }
@@ -1869,6 +1913,14 @@ impl App {
                 d
             }
         };
+        if c::is_gone(l) && !c::is_folder(l, &dir) {
+            rfd::MessageDialog::new()
+                .set_title("Hotwire")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!("{}\n\nThat folder has no {}, and Hotwire can't download it. Pick another runner, or a folder that already has {}.", c::gone_text(l), l.name(), l.name()))
+                .show();
+            return;
+        }
         self.settings.layer = l.key().into();
         c::set_layer(l);
         self.settings.set_dir(dir);
@@ -1889,6 +1941,7 @@ impl App {
         let busy = self.busy();
         let gpu = self.shared.lock().unwrap().gpu.clone();
         let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        self.ask_runners(&ctx);
         let suggested = suggested_for(amd_only);
         let port = self.shared.lock().unwrap().port.clone();
         let mut pick = None;
@@ -1910,25 +1963,34 @@ impl App {
                         ui.label(RichText::new(l.name()).font(semi(18.0)));
                         ui.add_space(4.0);
                         ui.label(RichText::new(l.cards()).size(13.0).color(DIM));
-                        if suggested.contains(&l) {
+                        let gone = c::is_gone(l);
+                        if gone {
+                            ui.add_space(4.0);
+                            badge(ui, "Not on GitHub any more", Badge::Warn);
+                        } else if suggested.contains(&l) {
                             ui.add_space(4.0);
                             badge(ui, "Suggested", Badge::Wait);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("GitHub").on_hover_text(format!("github.com/{}", l.repo())).clicked() {
+                            if !gone && ui.button("GitHub").on_hover_text(format!("github.com/{}", l.repo())).clicked() {
                                 c::open_url(&format!("https://github.com/{}", l.repo()));
                             }
                             if cur {
                                 badge(ui, "✓  In use", Badge::Ok);
                             } else {
                                 let b = egui::Button::new(RichText::new("Use").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(64.0, 30.0));
-                                if ui.add_enabled(!busy, b).on_disabled_hover_text("Wait until Hotwire is done, or close the game").clicked() {
+                                let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { format!("{} Install it somewhere first.", c::gone_text(l)) };
+                                if ui.add_enabled(!busy && !(gone && !have), b).on_disabled_hover_text(why).clicked() {
                                     pick = Some(l);
                                 }
                             }
                         });
                     });
-                    ui.label(RichText::new(l.blurb()).color(DIM));
+                    if c::is_gone(l) {
+                        ui.label(RichText::new(format!("{} {}", c::gone_text(l), if have { "Your copy still plays, but it won't get updates." } else { "Hotwire can't download it." })).color(WARN));
+                    } else {
+                        ui.label(RichText::new(l.blurb()).color(DIM));
+                    }
                     let state = if have {
                         format!("{} installed in {}", tag.as_deref().unwrap_or("Version unknown,"), root.display())
                     } else if self.settings.dir_of(l).is_some() {
@@ -2322,13 +2384,12 @@ fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(12.0);
 }
 
-/// The runners that suit the graphics card best, best first (by Portwatch VI's scores).
-fn suggested_for(amd_only: bool) -> [c::Layer; 3] {
-    if amd_only {
-        [c::Layer::LarpAmd, c::Layer::Larp, c::Layer::Bogdy]
-    } else {
-        [c::Layer::Vodka, c::Layer::Larp, c::Layer::LarpAmd]
-    }
+/// The runners that suit the graphics card best, best first (by Portwatch VI's scores),
+/// leaving out any that GitHub no longer has.
+fn suggested_for(amd_only: bool) -> Vec<c::Layer> {
+    use c::Layer::*;
+    let pref: &[c::Layer] = if amd_only { &[LarpAmd, Larp, Bogdy, ReVictory] } else { &[Vodka, Larp, LarpAmd, ReVictory] };
+    pref.iter().copied().filter(|l| !c::is_gone(*l)).take(3).collect()
 }
 
 /// One sidebar entry; returns true when clicked.
@@ -2479,7 +2540,13 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
     let releases = match c::fetch_releases() {
         Ok(r) => r,
         Err(e) => {
-            let msg = if have { "Couldn't reach GitHub. You can still play the installed version.".to_string() } else { format!("Couldn't reach GitHub: {e}") };
+            let gone = c::is_gone(c::layer());
+            let msg = match (gone, have) {
+                (true, true) => format!("{e} You can still play the installed version, but it can't be updated."),
+                (true, false) => format!("{e} Pick another runner on the Runners page."),
+                (false, true) => "Couldn't reach GitHub. You can still play the installed version.".to_string(),
+                (false, false) => format!("Couldn't reach GitHub: {e}"),
+            };
             set_status(sh, ctx, msg, Tone::Warn);
             set_larp(sh, LarpState::Failed);
             return Ok(());
@@ -2805,9 +2872,17 @@ fn main() -> eframe::Result {
 /// `Hotwire.exe --selftest`: release lookup, GPU and existing Larp folders, written to selftest.txt.
 fn selftest() {
     let mut out = String::new();
-    match c::fetch_releases() {
-        Ok(rel) => {
-            for ch in &c::CHANNELS {
+    // LARP's channels first. A runner GitHub can't give doesn't stop the rest of the test.
+    let rel = match c::fetch_releases_for(c::Layer::Larp) {
+        Ok(rel) => rel,
+        Err(e) => {
+            out.push_str(&format!("larp -> ERROR {e}\n"));
+            Vec::new()
+        }
+    };
+    {
+        {
+            for ch in c::CHANNELS.iter().filter(|_| !rel.is_empty()) {
                 let line = match c::find_latest(&rel, ch) {
                     Some(f) => format!("{} -> {}  {}  {}", ch.key, f.release.tag_name, f.asset.name, c::expected_hash(&f).unwrap_or_default()),
                     None => format!("{} -> none", ch.key),
@@ -2862,7 +2937,6 @@ fn selftest() {
                 ));
             }
         }
-        Err(e) => out.push_str(&format!("ERROR: {e}\n")),
     }
     let _ = std::fs::write(c::exe_dir().join("selftest.txt"), out);
 }

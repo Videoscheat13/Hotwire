@@ -59,6 +59,59 @@ pub fn layer() -> Layer {
     LAYERS.get(LAYER.load(Ordering::Relaxed) as usize).copied().unwrap_or(Layer::Larp)
 }
 
+// Runners whose GitHub repository answered 404 (removed or made private), one bit each, and the
+// ones that answered at all, so "not checked yet" stays apart from "there".
+static GONE: AtomicU8 = AtomicU8::new(0);
+static SEEN: AtomicU8 = AtomicU8::new(0);
+
+fn bit(l: Layer) -> u8 {
+    1 << LAYERS.iter().position(|x| *x == l).unwrap_or(0)
+}
+
+fn mark_gone(l: Layer, gone: bool) {
+    SEEN.fetch_or(bit(l), Ordering::Relaxed);
+    if gone {
+        GONE.fetch_or(bit(l), Ordering::Relaxed);
+    } else {
+        GONE.fetch_and(!bit(l), Ordering::Relaxed);
+    }
+}
+
+/// GitHub said this runner's repository doesn't exist (any more).
+pub fn is_gone(l: Layer) -> bool {
+    GONE.load(Ordering::Relaxed) & bit(l) != 0
+}
+
+/// Hotwire has asked GitHub about this runner in this session.
+pub fn is_checked(l: Layer) -> bool {
+    SEEN.load(Ordering::Relaxed) & bit(l) != 0
+}
+
+/// Why a runner that is gone can't be installed or updated.
+pub fn gone_text(l: Layer) -> String {
+    format!("{} is no longer on GitHub: github.com/{} was removed or made private.", l.name(), l.repo())
+}
+
+/// Asks GitHub whether the runner's repository is there; marks it gone on a 404.
+/// Network trouble leaves it unchecked.
+pub fn check_available(l: Layer) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    match agent
+        .get(format!("https://api.github.com/repos/{}", l.repo()))
+        .header("User-Agent", UA)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(_) => mark_gone(l, false),
+        Err(ureq::Error::StatusCode(404 | 451)) => mark_gone(l, true),
+        Err(_) => {}
+    }
+}
+
 pub fn set_layer(l: Layer) {
     let i = LAYERS.iter().position(|x| *x == l).unwrap_or(0);
     LAYER.store(i as u8, Ordering::Relaxed);
@@ -823,12 +876,20 @@ pub fn fetch_releases_for(l: Layer) -> Res<Vec<Release>> {
         .timeout_global(Some(Duration::from_secs(25)))
         .build()
         .into();
-    let mut resp = agent
+    let mut resp = match agent
         .get(format!("https://api.github.com/repos/{}/releases?per_page=40", l.repo()))
         .header("User-Agent", UA)
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(err)?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(404 | 451)) => {
+            mark_gone(l, true);
+            return Err(gone_text(l));
+        }
+        Err(e) => return Err(err(e)),
+    };
+    mark_gone(l, false);
     let text = resp.body_mut().read_to_string().map_err(err)?;
     let mut list: Vec<Release> = serde_json::from_str(&text).map_err(err)?;
     list.retain(|r| !r.draft);
@@ -2353,5 +2414,16 @@ mod tests {
         let backups: Vec<_> = fs::read_dir(t.join("lad/Hotwire/settings-backups")).unwrap().flatten().collect();
         assert_eq!(fs::read_to_string(backups[0].path().join("7952987A/settings.ini")).unwrap(), "a = 1\n");
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn gone_runners() {
+        // Only Bogdy's bit is touched here; LARP stays as it is.
+        assert!(!is_checked(Layer::Bogdy) && !is_gone(Layer::Bogdy));
+        mark_gone(Layer::Bogdy, true);
+        assert!(is_checked(Layer::Bogdy) && is_gone(Layer::Bogdy) && !is_gone(Layer::Larp));
+        assert!(gone_text(Layer::Bogdy).contains("github.com/ByBogdy/victory-bogdy"));
+        mark_gone(Layer::Bogdy, false);
+        assert!(is_checked(Layer::Bogdy) && !is_gone(Layer::Bogdy));
     }
 }

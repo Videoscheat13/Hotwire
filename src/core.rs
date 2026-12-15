@@ -482,6 +482,10 @@ impl Settings {
         self.dirs.insert(self.layer.clone(), d);
     }
 
+    pub fn set_dir_of(&mut self, l: Layer, d: PathBuf) {
+        self.dirs.insert(l.key().into(), d);
+    }
+
     pub fn root(&self) -> PathBuf {
         self.dir().cloned().unwrap_or_else(default_root)
     }

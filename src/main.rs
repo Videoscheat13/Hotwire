@@ -399,11 +399,16 @@ impl App {
             return;
         }
         let ctx = ctx.clone();
+        let sh = self.shared.clone();
         thread::spawn(move || {
             for l in c::LAYERS {
                 if !c::is_checked(l) {
                     c::check_available(l);
                 }
+            }
+            if sh.lock().unwrap().found.is_none() {
+                let found = c::find_runner_folders();
+                sh.lock().unwrap().found = Some(found);
             }
             ctx.request_repaint();
         });
@@ -1950,8 +1955,12 @@ impl App {
         let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
         self.ask_runners(&ctx);
         let suggested = suggested_for(amd_only);
-        let port = self.shared.lock().unwrap().port.clone();
-        let mut pick = None;
+        let (port, found) = {
+            let s = self.shared.lock().unwrap();
+            (s.port.clone(), s.found.clone())
+        };
+        // (runner, folder to use or install into; None: let the player pick one)
+        let mut pick: Option<(c::Layer, Option<PathBuf>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(860.0);
             page_title(ui, "Runners", "Hotwire installs, updates and starts the runner you pick. Each keeps its own folder, saves and settings, so you can switch back and forth.");
@@ -1965,6 +1974,8 @@ impl App {
                 let root = self.settings.root_of(l);
                 let have = c::is_folder(l, &root);
                 let tag = c::installed_tag_for(l, &root);
+                // A copy elsewhere on this PC, when the chosen folder has none.
+                let here = if have { None } else { found.as_ref().and_then(|f| f.iter().find(|(fl, _)| *fl == l).map(|(_, d)| d.clone())) };
                 card_frame(ui, cur, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(l.name()).font(semi(18.0)));
@@ -1985,10 +1996,26 @@ impl App {
                             if cur {
                                 badge(ui, "✓  In use", Badge::Ok);
                             } else {
-                                let b = egui::Button::new(RichText::new("Use").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(64.0, 30.0));
-                                let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { format!("{} Install it somewhere first.", c::gone_text(l)) };
-                                if ui.add_enabled(!busy && !(gone && !have), b).on_disabled_hover_text(why).clicked() {
-                                    pick = Some(l);
+                                // Use: it is on this PC. Install: Hotwire downloads it first.
+                                let install = !have && here.is_none();
+                                let b = egui::Button::new(RichText::new(if install { "Install" } else { "Use" }).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16)))
+                                    .fill(ACCENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(72.0, 30.0));
+                                let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { format!("{} Hotwire can't download it.", c::gone_text(l)) };
+                                let into = if have { root.clone() } else { here.clone().unwrap_or_else(|| root.clone()) };
+                                let hover = if have {
+                                    format!("Switches to {}", l.name())
+                                } else if here.is_some() {
+                                    format!("Uses the {} folder Hotwire found: {}", l.name(), into.display())
+                                } else {
+                                    format!("Downloads {} into {} and switches to it", l.name(), into.display())
+                                };
+                                if ui.add_enabled(!busy && !(gone && install), b).on_hover_text(hover).on_disabled_hover_text(why).clicked() {
+                                    pick = Some((l, Some(into)));
+                                }
+                                if !have && ui.add_enabled(!busy, egui::Button::new("Other folder...")).on_hover_text(format!("Pick your own {} folder, or an empty folder to install it into", l.name())).clicked() {
+                                    pick = Some((l, None));
                                 }
                             }
                         });
@@ -2000,12 +2027,14 @@ impl App {
                     }
                     let state = if have {
                         format!("{} installed in {}", tag.as_deref().unwrap_or("Version unknown,"), root.display())
+                    } else if let Some(d) = &here {
+                        format!("Already on this PC: {}", d.display())
                     } else if self.settings.dir_of(l).is_some() {
                         format!("Not installed yet. It goes into {}", root.display())
                     } else {
                         "Not installed".to_string()
                     };
-                    ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
+                    ui.label(RichText::new(state).size(13.0).color(if have || here.is_some() { GOOD } else { DIM }));
                     if let Some(Ok(r)) = &port {
                         if let Some((i, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
                             ui.label(
@@ -2025,10 +2054,49 @@ impl App {
             );
             ui.add_space(20.0);
         });
-        if let Some(l) = pick {
-            self.switch_layer(&ctx, l);
-            if c::layer() == l {
-                self.page = Page::Home;
+        if let Some((l, dir)) = pick {
+            self.use_runner(&ctx, l, dir);
+        }
+    }
+
+    /// Use or install a runner from the Runners or Port status page: `dir` is the folder it is
+    /// in or goes into (None: the player picks one). Goes to Home, where the download shows.
+    fn use_runner(&mut self, ctx: &egui::Context, l: c::Layer, dir: Option<PathBuf>) {
+        let dir = match dir {
+            Some(d) => d,
+            None => {
+                let Some(mut d) = rfd::FileDialog::new()
+                    .set_title(format!("Choose your {0} folder, or an empty folder to install {0} into (outside the game folder)", l.name()))
+                    .pick_folder()
+                else {
+                    return;
+                };
+                if !c::is_folder(l, &d) && c::is_folder(l, &d.join(l.folder())) {
+                    d = d.join(l.folder());
+                }
+                d
+            }
+        };
+        if c::is_gone(l) && !c::is_folder(l, &dir) {
+            rfd::MessageDialog::new()
+                .set_title("Hotwire")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!("{}\n\nThat folder has no {}, and Hotwire can't download it.", c::gone_text(l), l.name()))
+                .show();
+            return;
+        }
+        let before = self.settings.dir_of(l).cloned();
+        self.settings.set_dir_of(l, dir);
+        self.switch_layer(ctx, l);
+        if c::layer() == l {
+            self.page = Page::Home;
+        } else {
+            // Switching was cancelled: the runner keeps the folder it had.
+            match before {
+                Some(d) => self.settings.set_dir_of(l, d),
+                None => {
+                    self.settings.dirs.remove(l.key());
+                }
             }
         }
     }
@@ -2298,7 +2366,8 @@ impl App {
                                 ui.label(RichText::new(&b.name).font(semi(17.0)));
                                 if let Some(l) = ours {
                                     badge(ui, "In Hotwire", Badge::Ok);
-                                    if l != c::layer() && ui.add_enabled(!busy, egui::Button::new("Use")).clicked() {
+                                    let have = c::is_folder(l, &self.settings.root_of(l));
+                                    if l != c::layer() && ui.add_enabled(!busy && (have || !c::is_gone(l)), egui::Button::new(if have { "Use" } else { "Install" })).clicked() {
                                         pick = Some(l);
                                     }
                                 }
@@ -2352,13 +2421,13 @@ impl App {
             ui.add_space(20.0);
         });
         if let Some(l) = pick {
-            self.switch_layer(&ctx, l);
-            if c::layer() == l {
-                self.page = Page::Home;
-            }
+            let root = self.settings.root_of(l);
+            let found = self.shared.lock().unwrap().found.clone();
+            let here = found.and_then(|f| f.into_iter().find(|(fl, _)| *fl == l).map(|(_, d)| d));
+            let dir = if c::is_folder(l, &root) { root } else { here.unwrap_or(root) };
+            self.use_runner(&ctx, l, Some(dir));
         }
     }
-
 }
 
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {

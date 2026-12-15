@@ -1845,7 +1845,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if gone {
                                 if !here.is_empty() {
-                                    let b = egui::Button::new(RichText::new("Use it").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
+                                    let b = egui::Button::new(RichText::new("Use copy on PC").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
                                     if ui.add(b).on_hover_text(format!("Plays the {} you have. It can't be updated.", l.name())).clicked() {
                                         pick = Some((l, here.first().cloned()));
                                     }
@@ -1855,10 +1855,14 @@ impl App {
                                 }
                                 return;
                             }
-                            let main = if here.is_empty() { "Install" } else { "Use it" };
-                            let b = egui::Button::new(RichText::new(main).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
-                            if ui.add(b).on_hover_text(if here.is_empty() { format!("Downloads {} into {}", l.name(), c::default_root_of(l).display()) } else { format!("Uses the {} folder Hotwire found", l.name()) }).clicked() {
-                                pick = Some((l, Some(here.first().cloned().unwrap_or_else(|| c::default_root_of(l)))));
+                            let b = egui::Button::new(RichText::new("Install").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
+                            if ui.add(b).on_hover_text(format!("Downloads {} into {}", l.name(), c::default_root_of(l).display())).clicked() {
+                                pick = Some((l, Some(c::default_root_of(l))));
+                            }
+                            if let Some(d) = here.first() {
+                                if ui.button("Use copy on PC").on_hover_text(format!("Uses the {} copy Hotwire found in {}, without downloading", l.name(), d.display())).clicked() {
+                                    pick = Some((l, Some(d.clone())));
+                                }
                             }
                             if ui.button("Other folder...").on_hover_text(format!("Pick your own {} folder, or an empty folder to install it into", l.name())).clicked() {
                                 pick = Some((l, None));
@@ -1871,7 +1875,7 @@ impl App {
                         ui.label(RichText::new(l.blurb()).color(DIM));
                     }
                     if let Some(d) = here.first() {
-                        ui.label(RichText::new(format!("Already on this PC: {}", d.display())).size(13.0).color(GOOD));
+                        ui.label(RichText::new(format!("A copy is on this PC: {}", d.display())).size(13.0).color(DIM));
                     }
                     if let Some(Ok(r)) = &port {
                         if let Some((n, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
@@ -1996,23 +2000,21 @@ impl App {
                             if cur {
                                 badge(ui, "✓  In use", Badge::Ok);
                             } else {
-                                // Use: it is on this PC. Install: Hotwire downloads it first.
-                                let install = !have && here.is_none();
+                                // Use: it is installed. Install: Hotwire downloads it first.
+                                let install = !have;
                                 let b = egui::Button::new(RichText::new(if install { "Install" } else { "Use" }).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16)))
                                     .fill(ACCENT)
                                     .stroke(Stroke::NONE)
                                     .min_size(Vec2::new(72.0, 30.0));
                                 let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { format!("{} Hotwire can't download it.", c::gone_text(l)) };
-                                let into = if have { root.clone() } else { here.clone().unwrap_or_else(|| root.clone()) };
-                                let hover = if have {
-                                    format!("Switches to {}", l.name())
-                                } else if here.is_some() {
-                                    format!("Uses the {} folder Hotwire found: {}", l.name(), into.display())
-                                } else {
-                                    format!("Downloads {} into {} and switches to it", l.name(), into.display())
-                                };
+                                let hover = if have { format!("Switches to {}", l.name()) } else { format!("Downloads {} into {} and switches to it", l.name(), root.display()) };
                                 if ui.add_enabled(!busy && !(gone && install), b).on_hover_text(hover).on_disabled_hover_text(why).clicked() {
-                                    pick = Some((l, Some(into)));
+                                    pick = Some((l, Some(root.clone())));
+                                }
+                                if let Some(d) = &here {
+                                    if ui.add_enabled(!busy, egui::Button::new("Use copy on PC")).on_hover_text(format!("Uses the {} copy Hotwire found in {}, without downloading", l.name(), d.display())).clicked() {
+                                        pick = Some((l, Some(d.clone())));
+                                    }
                                 }
                                 if !have && ui.add_enabled(!busy, egui::Button::new("Other folder...")).on_hover_text(format!("Pick your own {} folder, or an empty folder to install it into", l.name())).clicked() {
                                     pick = Some((l, None));
@@ -2028,13 +2030,13 @@ impl App {
                     let state = if have {
                         format!("{} installed in {}", tag.as_deref().unwrap_or("Version unknown,"), root.display())
                     } else if let Some(d) = &here {
-                        format!("Already on this PC: {}", d.display())
+                        format!("Not installed. A copy is on this PC: {}", d.display())
                     } else if self.settings.dir_of(l).is_some() {
                         format!("Not installed yet. It goes into {}", root.display())
                     } else {
                         "Not installed".to_string()
                     };
-                    ui.label(RichText::new(state).size(13.0).color(if have || here.is_some() { GOOD } else { DIM }));
+                    ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
                     if let Some(Ok(r)) = &port {
                         if let Some((i, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
                             ui.label(
@@ -2422,10 +2424,7 @@ impl App {
         });
         if let Some(l) = pick {
             let root = self.settings.root_of(l);
-            let found = self.shared.lock().unwrap().found.clone();
-            let here = found.and_then(|f| f.into_iter().find(|(fl, _)| *fl == l).map(|(_, d)| d));
-            let dir = if c::is_folder(l, &root) { root } else { here.unwrap_or(root) };
-            self.use_runner(&ctx, l, Some(dir));
+            self.use_runner(&ctx, l, Some(root));
         }
     }
 }

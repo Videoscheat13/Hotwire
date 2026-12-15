@@ -89,7 +89,39 @@ pub fn is_checked(l: Layer) -> bool {
 
 /// Why a runner that is gone can't be installed or updated.
 pub fn gone_text(l: Layer) -> String {
-    format!("{} is no longer on GitHub: github.com/{} was removed or made private.", l.name(), l.repo())
+    format!("{}'s GitHub page has been taken down (github.com/{}).", l.name(), l.repo())
+}
+
+fn releases_cache(l: Layer) -> PathBuf {
+    app_dir().join("releases").join(format!("{}.json", l.key()))
+}
+
+fn parse_releases(text: &str) -> Res<Vec<Release>> {
+    let mut list: Vec<Release> = serde_json::from_str(text).map_err(err)?;
+    list.retain(|r| !r.draft);
+    // ISO-8601 dates sort as text.
+    list.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Ok(list)
+}
+
+/// The release list Hotwire last got from GitHub for this runner: its notes and versions stay
+/// readable when GitHub can't be reached or the repository is gone.
+pub fn cached_releases(l: Layer) -> Option<Vec<Release>> {
+    parse_releases(&fs::read_to_string(releases_cache(l)).ok()?).ok().filter(|v| !v.is_empty())
+}
+
+/// The lines of the build note a runner's package carries (BUILD.txt: version, branch, commit,
+/// shader cache impact), for when its release notes can't be had.
+pub fn build_note(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("BUILD.txt"))
+        .unwrap_or_default()
+        .replace('\r', "")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(12)
+        .map(String::from)
+        .collect()
 }
 
 /// Asks GitHub whether the runner's repository is there; marks it gone on a 404.
@@ -249,7 +281,7 @@ impl Layer {
 pub struct Channel {
     pub key: &'static str,
     pub label: &'static str,
-    layer: Layer,
+    pub layer: Layer,
     amd: bool,
     pub pre: bool,
 }
@@ -891,10 +923,11 @@ pub fn fetch_releases_for(l: Layer) -> Res<Vec<Release>> {
     };
     mark_gone(l, false);
     let text = resp.body_mut().read_to_string().map_err(err)?;
-    let mut list: Vec<Release> = serde_json::from_str(&text).map_err(err)?;
-    list.retain(|r| !r.draft);
-    // ISO-8601 dates sort as text.
-    list.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    let list = parse_releases(&text)?;
+    let cache = releases_cache(l);
+    if cache.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) {
+        let _ = fs::write(&cache, &text);
+    }
     Ok(list)
 }
 

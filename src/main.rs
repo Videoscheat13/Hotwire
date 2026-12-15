@@ -138,6 +138,8 @@ struct Notes {
     tag: String,
     pre: bool,
     lines: Vec<(String, bool)>,
+    /// From the runner's own folder (BUILD.txt), not its release notes.
+    about: bool,
 }
 
 #[derive(Default)]
@@ -572,7 +574,11 @@ impl App {
         let root = self.root();
         let ch = self.settings.channel.clone();
         thread::spawn(move || {
-            let Ok(rel) = c::fetch_releases() else { return };
+            let Ok(rel) = c::fetch_releases() else {
+                offline_notes(&sh, &root, c::channel(&ch));
+                ctx.request_repaint();
+                return;
+            };
             if c::installed_tag(&root).is_none() && c::is_larp_folder(&root) {
                 c::identify_installed(&root, &rel);
             }
@@ -586,6 +592,7 @@ impl App {
                     tag: f.release.tag_name.clone(),
                     pre: f.release.is_test(),
                     lines: c::notes_lines(f.release.body.as_deref().unwrap_or("")),
+                    about: false,
                 });
                 s.refresh = true;
             }
@@ -1290,7 +1297,7 @@ impl App {
         {
             let s = self.shared.lock().unwrap();
             if let Some(n) = &s.notes {
-                let title = format!("What's new in {}{}", n.tag, if n.pre { "  (test build)" } else { "" });
+                let title = if n.about { format!("About your {}", n.tag) } else { format!("What's new in {}{}", n.tag, if n.pre { "  (test build)" } else { "" }) };
                 ui.label(RichText::new(title).font(semi(16.0)));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().id_salt("notes").max_height(notes_h - 30.0).auto_shrink([false, false]).show(ui, |ui| {
@@ -2532,6 +2539,28 @@ fn install_self(sh: &SharedRef, ctx: &egui::Context, u: c::SelfUpdate) -> SelfSt
     }
 }
 
+/// Without GitHub: the notes Hotwire saved last time, else what the folder's BUILD.txt says.
+fn offline_notes(sh: &SharedRef, root: &std::path::Path, ch: &c::Channel) {
+    let installed = c::installed_tag(root);
+    let mut s = sh.lock().unwrap();
+    if let Some(rel) = c::cached_releases(ch.layer) {
+        s.releases = rel_notes(&rel, ch);
+        let r = installed.as_deref().and_then(|t| rel.iter().find(|r| r.tag_name == t)).or_else(|| c::find_latest(&rel, ch).and_then(|f| rel.iter().find(|r| r.tag_name == f.release.tag_name)));
+        if let Some(r) = r {
+            s.notes = Some(Notes { tag: r.tag_name.clone(), pre: r.is_test(), lines: c::notes_lines(r.body.as_deref().unwrap_or("")), about: false });
+            return;
+        }
+    }
+    let note = c::build_note(root);
+    if !note.is_empty() {
+        let tag = match installed {
+            Some(t) => format!("{} {t}", ch.layer.name()),
+            None => ch.layer.name().to_string(),
+        };
+        s.notes = Some(Notes { tag, pre: false, lines: note.into_iter().map(|l| (l, false)).collect(), about: true });
+    }
+}
+
 /// The update check, download, hash check and install. Runs on a worker thread.
 fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &c::Channel, force: bool) -> c::Res<()> {
     set_status(sh, ctx, "Checking for updates...", Tone::Dim);
@@ -2549,6 +2578,8 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
             };
             set_status(sh, ctx, msg, Tone::Warn);
             set_larp(sh, LarpState::Failed);
+            offline_notes(sh, root, ch);
+            ctx.request_repaint();
             return Ok(());
         }
     };
@@ -2569,6 +2600,7 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
             tag: found.release.tag_name.clone(),
             pre: found.release.is_test(),
             lines: c::notes_lines(found.release.body.as_deref().unwrap_or("")),
+            about: false,
         });
         s.refresh = true;
     }

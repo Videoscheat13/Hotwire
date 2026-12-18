@@ -39,6 +39,10 @@ pub struct Listed {
     pub key: String,
     pub name: String,
     pub repo: String,
+    /// Graphics cards it is made for, e.g. "NVIDIA · AMD" (from PortRadar; empty if unknown).
+    pub gpus: String,
+    pub on_portwatch: bool,
+    pub on_radar: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,7 +83,7 @@ fn reached(key: &str) -> &'static str {
 }
 
 /// "owner/name" on GitHub; not "gitlab.com/x/y" or a radicle address.
-fn is_github_repo(r: &str) -> bool {
+pub fn is_github_repo(r: &str) -> bool {
     let parts: Vec<&str> = r.split('/').collect();
     parts.len() == 2 && !parts[0].contains('.') && !r.contains(':') && parts.iter().all(|p| !p.is_empty())
 }
@@ -96,7 +100,7 @@ pub fn parse(text: &str) -> Res<Report> {
             }
             // Only plain GitHub "owner/name" repositories (not GitLab or other hosts).
             if let Some(repo) = b.get("repo").and_then(Value::as_str).filter(|r| is_github_repo(r)) {
-                listed.push(Listed { key: key.clone(), name: b.get("name").and_then(Value::as_str).unwrap_or(key).to_string(), repo: repo.to_string() });
+                listed.push(Listed { key: key.clone(), name: b.get("name").and_then(Value::as_str).unwrap_or(key).to_string(), repo: repo.to_string(), gpus: String::new(), on_portwatch: true, on_radar: false });
             }
             let lab = b.get("lab").cloned().unwrap_or(Value::Null);
             let Some(score) = num(&lab, "score") else { continue };

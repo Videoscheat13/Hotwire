@@ -166,6 +166,8 @@ struct Shared {
     releases: Vec<RelNote>,
     port: Option<Result<pw::Report, String>>,
     port_loading: bool,
+    /// PortRadar's Windows builds on GitHub, once loaded.
+    radar: Option<Result<Vec<pw::Listed>, String>>,
     /// The game Hotwire started has closed (for --exit-on-close).
     game_ended: bool,
     /// Other runners: what each repository offers (by Portwatch key), once looked up.
@@ -408,6 +410,12 @@ impl App {
             return;
         }
         self.load_port(ctx, false);
+        let (sh2, ctx2) = (self.shared.clone(), ctx.clone());
+        thread::spawn(move || {
+            let r = ot::fetch_radar();
+            sh2.lock().unwrap().radar = Some(r);
+            ctx2.request_repaint();
+        });
         let ctx = ctx.clone();
         let sh = self.shared.clone();
         let installed: Vec<(String, String)> = self.others.iter().map(|(k, i)| (k.clone(), i.repo.clone())).collect();
@@ -2133,35 +2141,49 @@ impl App {
             self.others.extend(done);
             ot::save(&self.others);
         }
-        let (port, offers, nvidia) = {
+        let (port, radar, offers, nvidia) = {
             let s = self.shared.lock().unwrap();
-            (s.port.clone(), s.offers.clone(), s.gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd))
+            (s.port.clone(), s.radar.clone(), s.offers.clone(), s.gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd))
         };
+        let both = ot::merge(
+            port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.listed.as_slice()).unwrap_or(&[]),
+            radar.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or(&[]),
+        );
         let listed: Vec<pw::Listed> = if installed {
-            let mut v: Vec<pw::Listed> = self.others.iter().map(|(k, i)| pw::Listed { key: k.clone(), name: i.name.clone(), repo: i.repo.clone() }).collect();
+            let mut v: Vec<pw::Listed> = self
+                .others
+                .iter()
+                .map(|(k, i)| match both.iter().find(|b| &b.key == k) {
+                    Some(b) => b.clone(),
+                    None => pw::Listed { key: k.clone(), name: i.name.clone(), repo: i.repo.clone(), gpus: String::new(), on_portwatch: false, on_radar: false },
+                })
+                .collect();
             v.sort_by_key(|l| l.name.to_ascii_lowercase());
             v
         } else {
             ui.label(RichText::new("Not installed").font(semi(22.0)));
             ui.label(
-                RichText::new("Every other runner Portwatch VI lists as being tested, from its own GitHub releases. Hotwire hasn't checked these: anyone can publish one, so install only what you trust. Hotwire checks each download against GitHub's SHA-256, unpacks it into its own folder and starts its exe; it doesn't run installers. Once installed, a runner moves up to your runners.")
+                RichText::new("Every other runner Portwatch VI or PortRadar lists, from its own GitHub releases. Hotwire hasn't checked these: anyone can publish one, so install only what you trust. Hotwire checks each download against GitHub's SHA-256, unpacks it into its own folder and starts its exe; it doesn't run installers. Once installed, a runner moves up to your runners.")
                     .color(DIM),
             );
             ui.add_space(10.0);
-            match &port {
-                Some(Ok(r)) => r.listed.iter().filter(|b| !self.others.contains_key(&b.key)).cloned().collect(),
-                Some(Err(e)) => {
-                    ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).color(WARN));
-                    return;
-                }
-                None => {
-                    ui.label(RichText::new("Loading Portwatch VI's list...").color(DIM));
+            if let Some(Err(e)) = &port {
+                ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).size(13.0).color(WARN));
+            }
+            if let Some(Err(e)) = &radar {
+                ui.label(RichText::new(format!("Couldn't load PortRadar's list: {e}")).size(13.0).color(WARN));
+            }
+            if port.is_none() || radar.is_none() {
+                ui.label(RichText::new("Loading the lists...").color(DIM));
+                if both.is_empty() {
                     return;
                 }
             }
+            both.iter().filter(|b| !self.others.contains_key(&b.key)).cloned().collect()
         };
         let ranked: Vec<pw::Build> = port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.clone()).unwrap_or_default();
         let ours: Vec<&str> = c::LAYERS.iter().map(|l| l.portwatch_key()).collect();
+        let our_repos: Vec<&str> = c::LAYERS.iter().map(|l| l.repo()).collect();
         enum Act {
             LookUp(pw::Listed),
             Install(pw::Listed, ot::Offer),
@@ -2172,12 +2194,15 @@ impl App {
             Page(String),
         }
         let mut act: Option<Act> = None;
-        for b in listed.iter().filter(|b| !ours.contains(&b.key.as_str()) && !ours.contains(&b.repo.as_str())) {
+        for b in listed.iter().filter(|b| !ours.contains(&b.key.as_str()) && !our_repos.iter().any(|r| r.eq_ignore_ascii_case(&b.repo))) {
             let inst = self.others.get(&b.key).cloned();
             let offer = offers.get(&b.key).cloned();
             card_frame(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&b.name).font(semi(17.0)));
+                    if !b.gpus.is_empty() {
+                        ui.label(RichText::new(&b.gpus).size(13.0).color(DIM));
+                    }
                     badge(ui, "Not checked by Hotwire", Badge::Wait);
                     if matches!(offer, Some(Err(_))) && inst.is_none() {
                         badge(ui, "Not available", Badge::Warn);
@@ -2242,6 +2267,8 @@ impl App {
                 }
                 if let Some((n, r)) = ranked.iter().enumerate().find(|(_, r)| r.key == b.key) {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, r.score, r.reached, r.testers)).size(13.0).color(DIM));
+                } else if b.on_radar && !b.on_portwatch {
+                    ui.label(RichText::new("Listed on PortRadar. No test reports on Portwatch VI yet.").size(13.0).color(DIM));
                 }
             });
             ui.add_space(8.0);

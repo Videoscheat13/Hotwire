@@ -4,10 +4,58 @@
 //! starts the exe the player uses. Installers and Linux-only builds get their download page.
 
 use crate::core::{self as c, Asset, Release, RepoError, Res};
+use crate::portwatch::{self as pw, Listed};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const RADAR: &str = "https://portradar.net/api/builds";
+
+/// PortRadar's Windows builds on GitHub. Its builds hosted anywhere else are left out.
+pub fn fetch_radar() -> Res<Vec<Listed>> {
+    parse_radar(&c::http_get_text(RADAR)?)
+}
+
+pub fn parse_radar(text: &str) -> Res<Vec<Listed>> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("PortRadar's list: {e}"))?;
+    let mut out: Vec<Listed> = Vec::new();
+    for b in v.get("builds").and_then(|b| b.as_array()).ok_or("PortRadar's list has no builds")? {
+        let s = |k: &str| b.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let flag = |k: &str| b.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        if s("platform") != "windows" {
+            continue;
+        }
+        let url = s("url");
+        let Some(path) = url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("http://github.com/")) else { continue };
+        let mut parts = path.split(['/', '?', '#']).filter(|p| !p.is_empty());
+        let (Some(owner), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let repo = format!("{owner}/{}", name.trim_end_matches(".git"));
+        if !pw::is_github_repo(&repo) || out.iter().any(|l| l.repo.eq_ignore_ascii_case(&repo)) {
+            continue;
+        }
+        let gpus: Vec<&str> = [("nvidia", "NVIDIA"), ("amd", "AMD"), ("intel", "Intel")].iter().filter(|(k, _)| flag(k)).map(|(_, n)| *n).collect();
+        let name = if s("name").is_empty() { repo.clone() } else { s("name") };
+        out.push(Listed { key: format!("gh:{}", repo.to_ascii_lowercase()), name, repo, gpus: gpus.join(" · "), on_portwatch: false, on_radar: true });
+    }
+    Ok(out)
+}
+
+/// Portwatch's list and PortRadar's together, one entry per GitHub repository, by name.
+pub fn merge(portwatch: &[Listed], radar: &[Listed]) -> Vec<Listed> {
+    let mut out: Vec<Listed> = portwatch.to_vec();
+    for r in radar {
+        match out.iter_mut().find(|l| l.repo.eq_ignore_ascii_case(&r.repo)) {
+            Some(l) => {
+                l.on_radar = true;
+                l.gpus = r.gpus.clone();
+            }
+            None => out.push(r.clone()),
+        }
+    }
+    out.sort_by_key(|l| l.name.to_ascii_lowercase());
+    out
+}
 
 /// What Hotwire keeps about one installed Other runner.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -312,6 +360,26 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(offer(&[], true).is_none());
+    }
+
+    #[test]
+    fn reads_portradar_and_merges() {
+        let json = r#"{"site":{},"builds":[
+            {"name":"A","url":"https://github.com/x/a","platform":"windows","nvidia":true,"amd":true,"intel":false},
+            {"name":"B","url":"https://github.com/y/b/releases","platform":"windows","nvidia":false,"amd":true},
+            {"name":"M","url":"https://git.example.st/z/m","platform":"windows","nvidia":true},
+            {"name":"L","url":"https://github.com/z/l","platform":"linux","amd":true},
+            {"name":"F","url":"https://fluxer.com/channels/1/2","platform":"windows"}]}"#;
+        let r = parse_radar(json).unwrap();
+        let repos: Vec<&str> = r.iter().map(|l| l.repo.as_str()).collect();
+        assert_eq!(repos, ["x/a", "y/b"]);
+        assert_eq!(r[0].gpus, "NVIDIA · AMD");
+        let pw = vec![Listed { key: "a".into(), name: "A".into(), repo: "X/A".into(), gpus: String::new(), on_portwatch: true, on_radar: false }];
+        let m = merge(&pw, &r);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].key, "a");
+        assert!(m[0].on_portwatch && m[0].on_radar);
+        assert_eq!(m[1].key, "gh:y/b");
     }
 
     #[test]

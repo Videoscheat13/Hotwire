@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -68,7 +68,41 @@ fn bit(l: Layer) -> u8 {
     1 << LAYERS.iter().position(|x| *x == l).unwrap_or(0)
 }
 
+/// Runners last seen taken down, so Hotwire still knows when GitHub can't be asked.
+fn gone_file() -> PathBuf {
+    app_dir().join("gone.txt")
+}
+
+pub fn load_gone() {
+    if let Ok(t) = fs::read_to_string(gone_file()) {
+        for k in t.lines() {
+            if let Some(l) = LAYERS.iter().find(|l| l.key() == k.trim()) {
+                GONE.fetch_or(bit(*l), Ordering::Relaxed);
+                SEEN.fetch_or(bit(*l), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn save_gone() {
+    let list: Vec<&str> = LAYERS.iter().filter(|l| is_gone(**l)).map(|l| l.key()).collect();
+    let _ = fs::create_dir_all(app_dir());
+    let _ = fs::write(gone_file(), list.join("\n"));
+}
+
+#[cfg(test)]
+fn save_gone() {}
+
 fn mark_gone(l: Layer, gone: bool) {
+    let was = GONE.load(Ordering::Relaxed);
+    mark_gone_bits(l, gone);
+    if GONE.load(Ordering::Relaxed) != was {
+        save_gone();
+    }
+}
+
+fn mark_gone_bits(l: Layer, gone: bool) {
     SEEN.fetch_or(bit(l), Ordering::Relaxed);
     if gone {
         GONE.fetch_or(bit(l), Ordering::Relaxed);
@@ -140,7 +174,12 @@ pub fn check_available(l: Layer) {
     {
         Ok(_) => mark_gone(l, false),
         Err(ureq::Error::StatusCode(404 | 451)) => mark_gone(l, true),
-        Err(_) => {}
+        // GitHub's limit for checks without an account, or no answer: ask the web page instead.
+        Err(_) => match agent.get(format!("https://github.com/{}", l.repo())).header("User-Agent", UA).call() {
+            Ok(_) => mark_gone(l, false),
+            Err(ureq::Error::StatusCode(404 | 451)) => mark_gone(l, true),
+            Err(_) => {}
+        },
     }
 }
 
@@ -180,6 +219,16 @@ impl Layer {
             Layer::Vodka => "skuza's fork of LARP for NVIDIA RTX cards only. Hotwire adds its runtimes.",
             Layer::ReVictory => "Built on VIctory, for AMD and NVIDIA. Opens its own launcher, with its own settings.",
             Layer::Bogdy => "Built on VIctory, for AMD Radeon RX 6000 and newer (NVIDIA experimental). Needs PowerShell 7.",
+        }
+    }
+    /// The graphics cards it is made for, as chips on the runner list.
+    pub fn gpus(self) -> &'static [&'static str] {
+        match self {
+            Layer::Larp => &["NVIDIA", "AMD"],
+            Layer::LarpAmd => &["AMD", "NVIDIA", "Intel"],
+            Layer::Vodka => &["NVIDIA RTX"],
+            Layer::ReVictory => &["AMD", "NVIDIA"],
+            Layer::Bogdy => &["AMD", "NVIDIA (experimental)"],
         }
     }
     /// Which cards it is meant for: shown on the runner list.
@@ -408,6 +457,8 @@ pub struct Settings {
     pub saved_layer: Option<String>,
     /// Hotwire has never been set up on this PC (there is no settings.ini yet).
     pub first: bool,
+    /// Runners the player removed from their list (by key). Their files are kept.
+    pub hidden: BTreeSet<String>,
 }
 
 impl Settings {
@@ -433,6 +484,7 @@ impl Settings {
             auto_self: get("autoUpdateHotwire").map(|v| v != "0").unwrap_or(true),
             saved_layer: None,
             first,
+            hidden: get("hidden").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         }
     }
 
@@ -451,6 +503,9 @@ impl Settings {
         m.insert("autoUpdateHotwire".into(), if self.auto_self { "1" } else { "0" }.into());
         if !self.ignored_save.is_empty() {
             m.insert("ignoredSave".into(), self.ignored_save.clone());
+        }
+        if !self.hidden.is_empty() {
+            m.insert("hidden".into(), self.hidden.iter().cloned().collect::<Vec<_>>().join(","));
         }
         let _ = fs::create_dir_all(app_dir());
         let _ = write_ini(&Self::file(), &m);
@@ -597,7 +652,9 @@ pub fn find_existing_larp_folders() -> Vec<PathBuf> {
 
 /// Every runner folder on this PC that Hotwire can find, with its runner, newest first.
 pub fn find_runner_folders() -> Vec<(Layer, PathBuf)> {
-    find_folders(&LAYERS).into_iter().filter_map(|d| LAYERS.into_iter().find(|l| is_folder(*l, &d)).map(|l| (l, d))).collect()
+    // Other runners are built on these runners and look like them, but aren't a copy of one.
+    let others = exe_dir().join("Other runners");
+    find_folders(&LAYERS).into_iter().filter(|d| !d.starts_with(&others)).filter_map(|d| LAYERS.into_iter().find(|l| is_folder(*l, &d)).map(|l| (l, d))).collect()
 }
 
 /// Folders that can hold saves to copy in: LARP and VODKA folders, and the data folders VODKA's

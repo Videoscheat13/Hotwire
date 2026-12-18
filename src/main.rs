@@ -4,10 +4,12 @@
 
 mod core;
 mod icon;
+mod others;
 mod portwatch;
 mod runtimes;
 
 use crate::core as c;
+use crate::others as ot;
 use crate::portwatch as pw;
 use crate::runtimes as rt;
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
@@ -166,6 +168,10 @@ struct Shared {
     port_loading: bool,
     /// The game Hotwire started has closed (for --exit-on-close).
     game_ended: bool,
+    /// Other runners: what each repository offers (by Portwatch key), once looked up.
+    offers: std::collections::BTreeMap<String, Result<Option<ot::Offer>, String>>,
+    /// Other runners installed by a worker thread, for the App to keep.
+    other_done: Vec<(String, ot::Installed)>,
     /// For the welcome page: the runner folders already on this PC (None while searching).
     found: Option<Vec<(c::Layer, PathBuf)>>,
 }
@@ -353,6 +359,8 @@ struct App {
     last_self: Instant,
     /// Asked GitHub which runners are still there (once, for the Welcome and Runners pages).
     asked_runners: bool,
+    /// Installed Other runners (others.json).
+    others: ot::State,
 }
 
 impl App {
@@ -386,6 +394,7 @@ impl App {
             last_auto: Instant::now(),
             last_self: Instant::now(),
             asked_runners: false,
+            others: ot::load(),
         }
     }
 
@@ -398,9 +407,16 @@ impl App {
         if std::mem::replace(&mut self.asked_runners, true) {
             return;
         }
+        self.load_port(ctx, false);
         let ctx = ctx.clone();
         let sh = self.shared.clone();
+        let installed: Vec<(String, String)> = self.others.iter().map(|(k, i)| (k.clone(), i.repo.clone())).collect();
         thread::spawn(move || {
+            let nvidia = sh.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
+            for (key, repo) in installed {
+                let r = ot::look_up(&repo, nvidia);
+                sh.lock().unwrap().offers.insert(key, r);
+            }
             for l in c::LAYERS {
                 if !c::is_checked(l) {
                     c::check_available(l);
@@ -2054,6 +2070,8 @@ impl App {
                     .size(13.0)
                     .color(DIM),
             );
+            ui.add_space(26.0);
+            self.others_section(ui, busy);
             ui.add_space(20.0);
         });
         if let Some((l, dir)) = pick {
@@ -2101,6 +2119,218 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Every runner Portwatch lists, beyond Hotwire's own: installed from its GitHub releases.
+    fn others_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let ctx = ui.ctx().clone();
+        // Keep what a worker thread installed.
+        let done: Vec<_> = std::mem::take(&mut self.shared.lock().unwrap().other_done);
+        if !done.is_empty() {
+            self.others.extend(done);
+            ot::save(&self.others);
+        }
+        let (port, offers, nvidia) = {
+            let s = self.shared.lock().unwrap();
+            (s.port.clone(), s.offers.clone(), s.gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd))
+        };
+        ui.label(RichText::new("Other runners").font(semi(22.0)));
+        ui.label(
+            RichText::new("Every runner Portwatch VI lists as being tested, from its own GitHub releases. Hotwire hasn't checked these: anyone can publish one, so install only what you trust. Hotwire checks each download against GitHub's SHA-256, unpacks it into its own folder and starts its exe; it doesn't run installers.")
+                .color(DIM),
+        );
+        ui.add_space(10.0);
+        let listed = match &port {
+            Some(Ok(r)) => r.listed.clone(),
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).color(WARN));
+                return;
+            }
+            None => {
+                ui.label(RichText::new("Loading Portwatch VI's list...").color(DIM));
+                return;
+            }
+        };
+        let ranked: Vec<pw::Build> = port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.clone()).unwrap_or_default();
+        let ours: Vec<&str> = c::LAYERS.iter().map(|l| l.portwatch_key()).collect();
+        enum Act {
+            LookUp(pw::Listed),
+            Install(pw::Listed, ot::Offer),
+            Play(String),
+            ChooseExe(String),
+            Folder(String),
+            Page(String),
+        }
+        let mut act: Option<Act> = None;
+        for b in listed.iter().filter(|b| !ours.contains(&b.key.as_str()) && !ours.contains(&b.repo.as_str())) {
+            let inst = self.others.get(&b.key).cloned();
+            let offer = offers.get(&b.key).cloned();
+            card_frame(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&b.name).font(semi(17.0)));
+                    badge(ui, "Not checked by Hotwire", Badge::Wait);
+                    if matches!(offer, Some(Err(_))) && inst.is_none() {
+                        badge(ui, "Not available", Badge::Warn);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("GitHub").on_hover_text(format!("github.com/{}", b.repo)).clicked() {
+                            act = Some(Act::Page(format!("https://github.com/{}", b.repo)));
+                        }
+                        let big = |t: &str| egui::Button::new(RichText::new(t).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(72.0, 30.0));
+                        match &inst {
+                            Some(i) => {
+                                if i.exe.is_some() {
+                                    if ui.add_enabled(!busy, big("Play")).on_hover_text(format!("Starts {}", i.dir.join(i.exe.clone().unwrap_or_default()).display())).clicked() {
+                                        act = Some(Act::Play(b.key.clone()));
+                                    }
+                                } else if ui.add_enabled(!busy, big("Choose exe...")).on_hover_text("Pick which exe Play starts").clicked() {
+                                    act = Some(Act::ChooseExe(b.key.clone()));
+                                }
+                                if let Some(Ok(Some(o @ ot::Offer::Install { tag, .. }))) = &offer {
+                                    if *tag != i.tag && ui.add_enabled(!busy, egui::Button::new(format!("Update to {tag}"))).clicked() {
+                                        act = Some(Act::Install(b.clone(), o.clone()));
+                                    }
+                                }
+                                if ui.button("⋯").on_hover_text("Folder, exe, remove").clicked() {
+                                    act = Some(Act::Folder(b.key.clone()));
+                                }
+                            }
+                            None => match &offer {
+                                Some(Ok(Some(ot::Offer::Page { .. }))) => {
+                                    if ui.add(big("Download page")).clicked() {
+                                        act = Some(Act::Page(format!("https://github.com/{}/releases", b.repo)));
+                                    }
+                                }
+                                Some(Ok(Some(o @ ot::Offer::Install { .. }))) => {
+                                    if ui.add_enabled(!busy, big("Install")).clicked() {
+                                        act = Some(Act::Install(b.clone(), o.clone()));
+                                    }
+                                }
+                                Some(Ok(None)) | Some(Err(_)) => {}
+                                None => {
+                                    if ui.add_enabled(!busy, big("Install")).on_hover_text(format!("Looks up {}'s newest release, then downloads it into {}", b.name, ot::folder_for(&b.name).display())).clicked() {
+                                        act = Some(Act::LookUp(b.clone()));
+                                    }
+                                }
+                            },
+                        }
+                    });
+                });
+                ui.label(RichText::new(format!("github.com/{}", b.repo)).size(13.0).color(DIM));
+                let line = match (&inst, &offer) {
+                    (Some(i), _) => Some((format!("{} installed in {}", i.tag, i.dir.display()), GOOD)),
+                    (None, Some(Err(e))) => Some((e.clone(), WARN)),
+                    (None, Some(Ok(None))) => Some(("It has no releases to download.".to_string(), WARN)),
+                    (None, Some(Ok(Some(ot::Offer::Page { tag, why })))) => Some((format!("{tag}: {why}"), DIM)),
+                    _ => None,
+                };
+                if let Some((t, col)) = line {
+                    ui.label(RichText::new(t).size(13.0).color(col));
+                }
+                if let Some((n, r)) = ranked.iter().enumerate().find(|(_, r)| r.key == b.key) {
+                    ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, r.score, r.reached, r.testers)).size(13.0).color(DIM));
+                }
+            });
+            ui.add_space(8.0);
+        }
+        let Some(act) = act else { return };
+        match act {
+            Act::Page(url) => c::open_url(&url),
+            Act::LookUp(b) => {
+                set_status(&self.shared, &ctx, format!("Looking up {}...", b.name), Tone::Dim);
+                let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+                self.shared.lock().unwrap().busy = true;
+                thread::spawn(move || {
+                    let r = ot::look_up(&b.repo, nvidia);
+                    sh.lock().unwrap().offers.insert(b.key.clone(), r.clone());
+                    match r {
+                        Ok(Some(o @ ot::Offer::Install { .. })) => install_other(&sh, &ctx2, &b, &o),
+                        Ok(Some(ot::Offer::Page { why, .. })) => set_status(&sh, &ctx2, format!("{}: {why} Use its download page.", b.name), Tone::Warn),
+                        Ok(None) => set_status(&sh, &ctx2, format!("{} has no releases to download.", b.name), Tone::Warn),
+                        Err(e) => set_status(&sh, &ctx2, format!("{}: {e}", b.name), Tone::Warn),
+                    }
+                    sh.lock().unwrap().busy = false;
+                    ctx2.request_repaint();
+                });
+            }
+            Act::Install(b, o) => {
+                let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+                self.shared.lock().unwrap().busy = true;
+                thread::spawn(move || {
+                    install_other(&sh, &ctx2, &b, &o);
+                    sh.lock().unwrap().busy = false;
+                    ctx2.request_repaint();
+                });
+            }
+            Act::Play(key) => {
+                if let Some(i) = self.others.get(&key) {
+                    match ot::start(i) {
+                        Ok(()) => set_status(&self.shared, &ctx, format!("Started {}.", i.name), Tone::Good),
+                        Err(e) => set_status(&self.shared, &ctx, e, Tone::Bad),
+                    }
+                }
+            }
+            Act::ChooseExe(key) => self.choose_other_exe(&key),
+            Act::Folder(key) => {
+                let Some(i) = self.others.get(&key).cloned() else { return };
+                let r = rfd::MessageDialog::new()
+                    .set_title(&i.name)
+                    .set_description(format!(
+                        "{} {} is in\n{}",
+                        i.name,
+                        i.tag,
+                        i.dir.display()
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Open folder".into(), "Choose exe...".into(), "Remove...".into()))
+                    .show();
+                match r {
+                    rfd::MessageDialogResult::Custom(s) if s == "Open folder" => c::open_path(&i.dir),
+                    rfd::MessageDialogResult::Custom(s) if s == "Choose exe..." => self.choose_other_exe(&key),
+                    rfd::MessageDialogResult::Custom(s) if s == "Remove..." => self.remove_other(&ctx, &key),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn choose_other_exe(&mut self, key: &str) {
+        let Some(i) = self.others.get_mut(key) else { return };
+        let Some(p) = rfd::FileDialog::new().set_title(format!("Which exe starts {}?", i.name)).set_directory(&i.dir).add_filter("Programs", &["exe", "cmd", "bat"]).pick_file() else {
+            return;
+        };
+        match p.strip_prefix(&i.dir) {
+            Ok(rel) => {
+                i.exe = Some(rel.to_path_buf());
+                ot::save(&self.others);
+            }
+            Err(_) => {
+                rfd::MessageDialog::new().set_title("Hotwire").set_description(format!("Pick an exe inside {}.", i.dir.display())).show();
+            }
+        }
+    }
+
+    fn remove_other(&mut self, ctx: &egui::Context, key: &str) {
+        let Some(i) = self.others.get(key).cloned() else { return };
+        let r = rfd::MessageDialog::new()
+            .set_title("Hotwire")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(format!("Remove {} {}?\n\nThis deletes its folder, with anything the runner saved in it:\n{}", i.name, i.tag, i.dir.display()))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if r != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        // Only a folder Hotwire made for it, under "Other runners".
+        let base = c::exe_dir().join("Other runners");
+        if i.dir.starts_with(&base) && i.dir != base {
+            if let Err(e) = std::fs::remove_dir_all(&i.dir) {
+                set_status(&self.shared, ctx, format!("Couldn't delete {}: {e}", i.dir.display()), Tone::Bad);
+                return;
+            }
+        }
+        self.others.remove(key);
+        ot::save(&self.others);
+        set_status(&self.shared, ctx, format!("Removed {}.", i.name), Tone::Dim);
     }
 
     // ---------- Release notes
@@ -2605,6 +2835,38 @@ fn install_self(sh: &SharedRef, ctx: &egui::Context, u: c::SelfUpdate) -> SelfSt
         Ok(()) => SelfState::Installed(u.version),
         Err(e) => SelfState::Failed(e),
     }
+}
+
+/// Downloads and unpacks an Other runner. Runs on a worker thread.
+fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Offer) {
+    let ot::Offer::Install { tag, asset, .. } = o else { return };
+    let dir = ot::folder_for(&b.name);
+    set_status(sh, ctx, format!("Downloading {} {tag}...", b.name), Tone::Fg);
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let name = b.name.clone();
+    let r = ot::install(o, &dir, |done, total| {
+        if last.elapsed() < Duration::from_millis(150) && done < total {
+            return;
+        }
+        last = Instant::now();
+        let mut s = sh.lock().unwrap();
+        s.progress = Some(if total > 0 { done as f32 / total as f32 } else { 0.0 });
+        s.status = format!("Downloading {name} {tag}  {:.1} / {:.1} MB", done as f64 / 1048576.0, total.max(asset.size) as f64 / 1048576.0);
+        s.tone = Some(Tone::Fg);
+        drop(s);
+        ctx.request_repaint();
+    });
+    sh.lock().unwrap().progress = None;
+    match r {
+        Ok(n) => {
+            let exe = ot::guess_exe(&dir);
+            let note = if exe.is_some() { "Press Play to start it." } else { "Choose which exe Play starts." };
+            set_status(sh, ctx, format!("{} {tag} installed ({n} files). {note}", b.name), Tone::Good);
+            sh.lock().unwrap().other_done.push((b.key.clone(), ot::Installed { name: b.name.clone(), repo: b.repo.clone(), tag: tag.clone(), dir, exe }));
+        }
+        Err(e) => set_status(sh, ctx, format!("{}: {e}", b.name), Tone::Bad),
+    }
+    ctx.request_repaint();
 }
 
 /// Without GitHub: the notes Hotwire saved last time, else what the folder's BUILD.txt says.

@@ -24,7 +24,7 @@ Get-FileHash .\Hotwire.exe
 
 ### Runners
 
-Open **Runners** in the sidebar and press **Use** on the one you want. Hotwire suggests the best ones for your graphics card, and shows each one's version and Portwatch VI score. Each runner keeps its own folder, saves and settings, so you can switch back and forth.
+Open **Runners** in the sidebar and press **Install** on the one you want (or **Use** once it's installed). Hotwire suggests the best ones for your graphics card, and shows each one's version and Portwatch VI score. Each runner keeps its own folder, saves and settings, so you can switch back and forth.
 
 | Runner | Cards | Hotwire starts it |
 |---|---|---|
@@ -33,6 +33,10 @@ Open **Runners** in the sidebar and press **Use** on the one you want. Hotwire s
 | VODKA | NVIDIA RTX only | yes, with your Play as settings |
 | ReVIctory | AMD and NVIDIA | opens ReVIctory's own launcher |
 | VIctory Bogdy | AMD Radeon RX 6000 and newer (NVIDIA experimental) | runs its PLAY.cmd with your game folder (needs PowerShell 7, which it offers to install) |
+
+LARP, Larp-AMD, ReVIctory and VIctory Bogdy are no longer on GitHub: Hotwire says so, can't install them, and a copy you already have still plays.
+
+**Other runners**, at the bottom of the Runners page, lists every other runner [Portwatch VI](https://portwatch-vi.xyz/) has in testing. Hotwire hasn't checked these, so install only what you trust. **Install** downloads the newest Windows zip or exe from the runner's GitHub releases, checks it against GitHub's SHA-256, unpacks it into `Other runners\<name>` next to Hotwire, and **Play** starts its exe. Hotwire doesn't run installers: runners that only come as a Setup.exe, or only for Linux, get a **Download page** button instead.
 
 For VODKA, Hotwire also downloads the runtimes VODKA needs (Direct3D 12 Agility SDK, SDL3, DLSS, FSR, XeSS, Streamline and the MFG Unlocker) from their official sources, and checks each file's SHA-256 before it is used. Click the **Runtimes** row to see them. The first time you press Play, Windows may ask for admin permission once, so VODKA can set its NVIDIA driver profile.
 

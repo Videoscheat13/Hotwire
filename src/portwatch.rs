@@ -33,8 +33,18 @@ impl Build {
     }
 }
 
+/// Any build Portwatch lists as being tested, with its GitHub repository.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub key: String,
+    pub name: String,
+    pub repo: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Every build being tested that has a GitHub repository, ranked or not, by name.
+    pub listed: Vec<Listed>,
     /// ISO time of the data, e.g. 2026-12-12T12:22:31.896Z.
     pub updated: String,
     /// The PC the scores are measured against.
@@ -68,14 +78,25 @@ fn reached(key: &str) -> &'static str {
     }
 }
 
+/// "owner/name" on GitHub; not "gitlab.com/x/y" or a radicle address.
+fn is_github_repo(r: &str) -> bool {
+    let parts: Vec<&str> = r.split('/').collect();
+    parts.len() == 2 && !parts[0].contains('.') && !r.contains(':') && parts.iter().all(|p| !p.is_empty())
+}
+
 pub fn parse(text: &str) -> Res<Report> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64);
     let mut ranked = Vec::new();
+    let mut listed = Vec::new();
     if let Some(builds) = v.get("builds").and_then(Value::as_object) {
         for (key, b) in builds {
             if b.get("status").and_then(Value::as_str) != Some("testing") {
                 continue;
+            }
+            // Only plain GitHub "owner/name" repositories (not GitLab or other hosts).
+            if let Some(repo) = b.get("repo").and_then(Value::as_str).filter(|r| is_github_repo(r)) {
+                listed.push(Listed { key: key.clone(), name: b.get("name").and_then(Value::as_str).unwrap_or(key).to_string(), repo: repo.to_string() });
             }
             let lab = b.get("lab").cloned().unwrap_or(Value::Null);
             let Some(score) = num(&lab, "score") else { continue };
@@ -106,8 +127,10 @@ pub fn parse(text: &str) -> Res<Report> {
         }
     }
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.testers.cmp(&a.testers)));
+    listed.sort_by_key(|l| l.name.to_ascii_lowercase());
     let totals = v.get("totals").cloned().unwrap_or(Value::Null);
     Ok(Report {
+        listed,
         updated: v.get("updated").and_then(Value::as_str).unwrap_or("").to_string(),
         reference: v.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
         testers: totals.get("testers").and_then(Value::as_u64).unwrap_or(0),

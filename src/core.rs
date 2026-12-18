@@ -847,7 +847,7 @@ pub fn identify_installed(root: &Path, releases: &[Release]) -> Option<String> {
 
 // ------------------------------------------------------------------ GitHub
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Debug)]
 pub struct Asset {
     pub name: String,
     pub browser_download_url: String,
@@ -933,6 +933,35 @@ pub fn fetch_releases_for(l: Layer) -> Res<Vec<Release>> {
         let _ = fs::write(&cache, &text);
     }
     Ok(list)
+}
+
+/// Why a repository's releases couldn't be had.
+pub enum RepoError {
+    /// 404 or 451: removed, made private or blocked.
+    Gone,
+    Other(String),
+}
+
+/// The releases of any GitHub repository ("owner/name"), newest first (for Other runners).
+pub fn fetch_repo_releases(repo: &str) -> Result<Vec<Release>, RepoError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
+        .into();
+    let mut resp = match agent
+        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=15"))
+        .header("User-Agent", UA)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(404 | 451)) => return Err(RepoError::Gone),
+        Err(ureq::Error::StatusCode(403 | 429)) => return Err(RepoError::Other("GitHub's limit for checks without an account is used up for now. Try again in an hour.".into())),
+        Err(e) => return Err(RepoError::Other(err(e))),
+    };
+    let text = resp.body_mut().read_to_string().map_err(|e| RepoError::Other(err(e)))?;
+    parse_releases(&text).map_err(RepoError::Other)
 }
 
 pub fn find_latest(releases: &[Release], ch: &Channel) -> Option<Found> {

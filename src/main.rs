@@ -2065,13 +2065,14 @@ impl App {
                 });
                 ui.add_space(10.0);
             }
+            self.others_section(ui, busy, true);
             ui.label(
                 RichText::new("ReVIctory and VIctory Bogdy have their own launcher or start script: Hotwire installs and updates them, and Play opens it.")
                     .size(13.0)
                     .color(DIM),
             );
             ui.add_space(26.0);
-            self.others_section(ui, busy);
+            self.others_section(ui, busy, false);
             ui.add_space(20.0);
         });
         if let Some((l, dir)) = pick {
@@ -2122,7 +2123,9 @@ impl App {
     }
 
     /// Every runner Portwatch lists, beyond Hotwire's own: installed from its GitHub releases.
-    fn others_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+    /// `installed`: the ones the player has (shown with Hotwire's own runners), else the
+    /// "Not installed" list below them.
+    fn others_section(&mut self, ui: &mut egui::Ui, busy: bool, installed: bool) {
         let ctx = ui.ctx().clone();
         // Keep what a worker thread installed.
         let done: Vec<_> = std::mem::take(&mut self.shared.lock().unwrap().other_done);
@@ -2134,21 +2137,27 @@ impl App {
             let s = self.shared.lock().unwrap();
             (s.port.clone(), s.offers.clone(), s.gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd))
         };
-        ui.label(RichText::new("Other runners").font(semi(22.0)));
-        ui.label(
-            RichText::new("Every runner Portwatch VI lists as being tested, from its own GitHub releases. Hotwire hasn't checked these: anyone can publish one, so install only what you trust. Hotwire checks each download against GitHub's SHA-256, unpacks it into its own folder and starts its exe; it doesn't run installers.")
-                .color(DIM),
-        );
-        ui.add_space(10.0);
-        let listed = match &port {
-            Some(Ok(r)) => r.listed.clone(),
-            Some(Err(e)) => {
-                ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).color(WARN));
-                return;
-            }
-            None => {
-                ui.label(RichText::new("Loading Portwatch VI's list...").color(DIM));
-                return;
+        let listed: Vec<pw::Listed> = if installed {
+            let mut v: Vec<pw::Listed> = self.others.iter().map(|(k, i)| pw::Listed { key: k.clone(), name: i.name.clone(), repo: i.repo.clone() }).collect();
+            v.sort_by_key(|l| l.name.to_ascii_lowercase());
+            v
+        } else {
+            ui.label(RichText::new("Not installed").font(semi(22.0)));
+            ui.label(
+                RichText::new("Every other runner Portwatch VI lists as being tested, from its own GitHub releases. Hotwire hasn't checked these: anyone can publish one, so install only what you trust. Hotwire checks each download against GitHub's SHA-256, unpacks it into its own folder and starts its exe; it doesn't run installers. Once installed, a runner moves up to your runners.")
+                    .color(DIM),
+            );
+            ui.add_space(10.0);
+            match &port {
+                Some(Ok(r)) => r.listed.iter().filter(|b| !self.others.contains_key(&b.key)).cloned().collect(),
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).color(WARN));
+                    return;
+                }
+                None => {
+                    ui.label(RichText::new("Loading Portwatch VI's list...").color(DIM));
+                    return;
+                }
             }
         };
         let ranked: Vec<pw::Build> = port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.clone()).unwrap_or_default();
@@ -2159,6 +2168,7 @@ impl App {
             Play(String),
             ChooseExe(String),
             Folder(String),
+            Remove(String),
             Page(String),
         }
         let mut act: Option<Act> = None;
@@ -2191,7 +2201,10 @@ impl App {
                                         act = Some(Act::Install(b.clone(), o.clone()));
                                     }
                                 }
-                                if ui.button("⋯").on_hover_text("Folder, exe, remove").clicked() {
+                                if ui.add_enabled(!busy, egui::Button::new("Remove")).on_hover_text("Takes it off your runners. Its files stay where they are.").clicked() {
+                                    act = Some(Act::Remove(b.key.clone()));
+                                }
+                                if ui.button("⋯").on_hover_text("Open its folder, or choose which exe Play starts").clicked() {
                                     act = Some(Act::Folder(b.key.clone()));
                                 }
                             }
@@ -2281,15 +2294,15 @@ impl App {
                         i.tag,
                         i.dir.display()
                     ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Open folder".into(), "Choose exe...".into(), "Remove...".into()))
+                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Open folder".into(), "Choose exe...".into(), "Cancel".into()))
                     .show();
                 match r {
                     rfd::MessageDialogResult::Custom(s) if s == "Open folder" => c::open_path(&i.dir),
                     rfd::MessageDialogResult::Custom(s) if s == "Choose exe..." => self.choose_other_exe(&key),
-                    rfd::MessageDialogResult::Custom(s) if s == "Remove..." => self.remove_other(&ctx, &key),
                     _ => {}
                 }
             }
+            Act::Remove(key) => self.remove_other(&ctx, &key),
         }
     }
 
@@ -2313,24 +2326,19 @@ impl App {
         let Some(i) = self.others.get(key).cloned() else { return };
         let r = rfd::MessageDialog::new()
             .set_title("Hotwire")
-            .set_level(rfd::MessageLevel::Warning)
-            .set_description(format!("Remove {} {}?\n\nThis deletes its folder, with anything the runner saved in it:\n{}", i.name, i.tag, i.dir.display()))
+            .set_description(format!(
+                "Remove {} from your runners?\n\nNo files are deleted: it stays in\n{}\n\nIt goes back to the Not installed list, and installing it again uses the same folder.",
+                i.name,
+                i.dir.display()
+            ))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if r != rfd::MessageDialogResult::Yes {
             return;
         }
-        // Only a folder Hotwire made for it, under "Other runners".
-        let base = c::exe_dir().join("Other runners");
-        if i.dir.starts_with(&base) && i.dir != base {
-            if let Err(e) = std::fs::remove_dir_all(&i.dir) {
-                set_status(&self.shared, ctx, format!("Couldn't delete {}: {e}", i.dir.display()), Tone::Bad);
-                return;
-            }
-        }
         self.others.remove(key);
         ot::save(&self.others);
-        set_status(&self.shared, ctx, format!("Removed {}.", i.name), Tone::Dim);
+        set_status(&self.shared, ctx, format!("Removed {} from your runners. Its files are still in {}.", i.name, i.dir.display()), Tone::Dim);
     }
 
     // ---------- Release notes

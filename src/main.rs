@@ -2280,11 +2280,7 @@ impl App {
                     }
                 });
             });
-            if c::is_gone(l) && have {
-                ui.label(RichText::new(format!("{} Your copy still plays, but it won't get updates.", c::gone_text(l))).color(WARN));
-            } else {
-                ui.label(RichText::new(l.blurb()).color(DIM));
-            }
+            ui.label(RichText::new(l.blurb()).color(DIM));
             let state = if have {
                 format!("{} installed in {}", tag.as_deref().unwrap_or("Version unknown,"), root.display())
             } else if let Some(d) = &here {
@@ -2962,38 +2958,43 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("#{}", i + 1)).font(semi(18.0)).color(DIM));
                                 ui.label(RichText::new(&b.name).font(semi(17.0)));
-                                if let Some(l) = ours {
+                                let installed = ours.is_none() && b.repo.is_some() && self.others.contains_key(&b.key);
+                                if ours.is_some() {
                                     badge(ui, "In Hotwire", Badge::Ok);
-                                    let have = c::is_folder(l, &self.settings.root_of(l));
-                                    if l != c::layer() && ui.add_enabled(!busy && (have || !c::is_gone(l)), egui::Button::new(if have { "Use" } else { "Install" })).clicked() {
-                                        pick = Some(l);
-                                    }
-                                } else if let Some(repo) = &b.repo {
-                                    if let Some(i) = self.others.get(&b.key) {
-                                        badge(ui, "Installed", Badge::Ok);
-                                        if i.exe.is_some() && ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
-                                            play_other = Some(b.key.clone());
-                                        }
-                                    } else {
-                                        match offers.get(&b.key) {
-                                            Some(Ok(Some(ot::Offer::Page { .. }))) => {
-                                                if ui.button("Download page").clicked() {
-                                                    c::open_url(&format!("https://github.com/{repo}/releases"));
-                                                }
-                                            }
-                                            Some(Err(_)) | Some(Ok(None)) => {
-                                                badge(ui, "Not available", Badge::Warn);
-                                            }
-                                            _ => {
-                                                if ui.add_enabled(!busy, egui::Button::new("Install")).on_hover_text(format!("Looks up {}'s newest release on GitHub and installs it into {}\n\n{NOT_CHECKED}", b.name, ot::folder_for(&b.name).display())).clicked() {
-                                                    get_other = Some(pw::Listed { key: b.key.clone(), name: b.name.clone(), repo: repo.clone(), gpus: String::new(), on_portwatch: true, on_radar: false });
-                                                }
-                                            }
-                                        }
-                                    }
+                                } else if installed {
+                                    badge(ui, "Installed", Badge::Ok);
                                 }
                                 gpu_chips(ui, &b.vendors.iter().map(String::as_str).collect::<Vec<_>>());
+                                // Right to left: the action sits at the far right, the score just before it.
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(l) = ours {
+                                        let have = c::is_folder(l, &self.settings.root_of(l));
+                                        if l != c::layer() && ui.add_enabled(!busy && (have || !c::is_gone(l)), egui::Button::new(if have { "Use" } else { "Install" })).clicked() {
+                                            pick = Some(l);
+                                        }
+                                    } else if let Some(repo) = &b.repo {
+                                        if let Some(i) = self.others.get(&b.key) {
+                                            if i.exe.is_some() && ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
+                                                play_other = Some(b.key.clone());
+                                            }
+                                        } else {
+                                            match offers.get(&b.key) {
+                                                Some(Ok(Some(ot::Offer::Page { .. }))) => {
+                                                    if ui.button("Download page").clicked() {
+                                                        c::open_url(&format!("https://github.com/{repo}/releases"));
+                                                    }
+                                                }
+                                                Some(Err(_)) | Some(Ok(None)) => {
+                                                    badge(ui, "Not available", Badge::Warn);
+                                                }
+                                                _ => {
+                                                    if ui.add_enabled(!busy, egui::Button::new("Install")).on_hover_text(format!("Looks up {}'s newest release on GitHub and installs it into {}\n\n{NOT_CHECKED}", b.name, ot::folder_for(&b.name).display())).clicked() {
+                                                        get_other = Some(pw::Listed { key: b.key.clone(), name: b.name.clone(), repo: repo.clone(), gpus: String::new(), on_portwatch: true, on_radar: false });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     ui.label(RichText::new(format!("{:.1}", b.score)).font(semi(20.0)).color(ACCENT));
                                 });
                             });

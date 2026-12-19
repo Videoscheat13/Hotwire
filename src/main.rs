@@ -367,6 +367,11 @@ struct App {
     others: ot::State,
     /// The search box under Not installed.
     search: String,
+    /// Other runners new on the lists since last time (None until both lists have loaded).
+    new_keys: Option<std::collections::BTreeSet<String>>,
+    /// Installed Other runners get updated when this is set: on start, then every 6 hours.
+    others_due: bool,
+    others_at: Instant,
 }
 
 impl App {
@@ -402,6 +407,9 @@ impl App {
             asked_runners: false,
             others: ot::load(),
             search: String::new(),
+            new_keys: None,
+            others_due: true,
+            others_at: Instant::now(),
         }
     }
 
@@ -1552,6 +1560,7 @@ impl App {
                         if ui.checkbox(&mut self.settings.auto_update, "Check for updates on startup and every 6 hours").changed() {
                             self.settings.save();
                         }
+                        ui.label(RichText::new("Also updates the Other runners you've installed, unless one is open.").size(13.0).color(DIM));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Build").color(DIM));
                             if l != c::Layer::Larp {
@@ -2248,11 +2257,76 @@ impl App {
     /// "Not installed" list below them.
     /// Keeps the Other runners a worker thread installed.
     fn take_other_done(&mut self) {
-        let done: Vec<_> = std::mem::take(&mut self.shared.lock().unwrap().other_done);
+        let mut done: Vec<_> = std::mem::take(&mut self.shared.lock().unwrap().other_done);
         if !done.is_empty() {
+            // An update keeps the exe the player chose, if it is still there.
+            for (k, new) in done.iter_mut() {
+                if let Some(e) = self.others.get(k).and_then(|o| o.exe.clone()) {
+                    if new.dir.join(&e).is_file() {
+                        new.exe = Some(e);
+                    }
+                }
+            }
             self.others.extend(done);
             ot::save(&self.others);
         }
+    }
+
+    /// Once both lists have loaded: which Other runners are new since last time.
+    fn mark_new(&mut self) {
+        if self.new_keys.is_some() {
+            return;
+        }
+        {
+            let s = self.shared.lock().unwrap();
+            if s.port.is_none() || s.radar.is_none() {
+                return;
+            }
+        }
+        let keys: Vec<String> = self.merged_lists().into_iter().map(|b| b.key).collect();
+        self.new_keys = Some(ot::take_new(&keys));
+    }
+
+    fn is_new(&self, key: &str) -> bool {
+        self.new_keys.as_ref().is_some_and(|n| n.contains(key))
+    }
+
+    /// Updates every installed Other runner that has a newer release, one at a time, on a
+    /// worker thread. Skips one whose exe is open.
+    fn update_others(&mut self, ctx: &egui::Context) {
+        self.take_other_done();
+        let list: Vec<(String, ot::Installed)> = self.others.iter().map(|(k, i)| (k.clone(), i.clone())).collect();
+        if list.is_empty() {
+            return;
+        }
+        let nvidia = self.shared.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
+        let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+        self.shared.lock().unwrap().busy = true;
+        thread::spawn(move || {
+            let mut updated = Vec::new();
+            for (key, i) in list {
+                let r = ot::look_up(&i.repo, nvidia);
+                sh.lock().unwrap().offers.insert(key.clone(), r.clone());
+                let Ok(Some(o @ ot::Offer::Install { .. })) = r else { continue };
+                let ot::Offer::Install { tag, .. } = &o else { continue };
+                if *tag == i.tag {
+                    continue;
+                }
+                if ot::in_use(&i) {
+                    set_status(&sh, &ctx2, format!("{} {tag} is out. Close {} to update it.", i.name, i.name), Tone::Warn);
+                    continue;
+                }
+                let b = pw::Listed { key, name: i.name.clone(), repo: i.repo.clone(), gpus: String::new(), on_portwatch: false, on_radar: false };
+                if install_other(&sh, &ctx2, &b, &o) {
+                    updated.push(format!("{} {tag}", i.name));
+                }
+            }
+            if !updated.is_empty() {
+                set_status(&sh, &ctx2, format!("Updated {}.", updated.join(", ")), Tone::Good);
+            }
+            sh.lock().unwrap().busy = false;
+            ctx2.request_repaint();
+        });
     }
 
     /// Looks up an Other runner's newest release and, if Hotwire can, installs it. On a worker thread.
@@ -2265,7 +2339,9 @@ impl App {
             let r = ot::look_up(&b.repo, nvidia);
             sh.lock().unwrap().offers.insert(b.key.clone(), r.clone());
             match r {
-                Ok(Some(o @ ot::Offer::Install { .. })) => install_other(&sh, &ctx2, &b, &o),
+                Ok(Some(o @ ot::Offer::Install { .. })) => {
+                    install_other(&sh, &ctx2, &b, &o);
+                }
                 Ok(Some(ot::Offer::Page { why, .. })) => set_status(&sh, &ctx2, format!("{}: {why} Use its download page.", b.name), Tone::Warn),
                 Ok(None) => set_status(&sh, &ctx2, format!("{} has no releases to download.", b.name), Tone::Warn),
                 Err(e) => set_status(&sh, &ctx2, format!("{}: {e}", b.name), Tone::Warn),
@@ -2310,6 +2386,7 @@ impl App {
     fn others_section(&mut self, ui: &mut egui::Ui, busy: bool, which: Which) -> usize {
         let ctx = ui.ctx().clone();
         self.take_other_done();
+        self.mark_new();
         let (port, radar, offers) = {
             let s = self.shared.lock().unwrap();
             (s.port.clone(), s.radar.clone(), s.offers.clone())
@@ -2347,7 +2424,9 @@ impl App {
             if which == Which::More {
                 self.welcome_split(&self.merged_lists()).1
             } else {
-                both.iter().filter(|b| !self.others.contains_key(&b.key) && matches_search(&self.search, &b.name, &b.repo)).cloned().collect()
+                let mut v: Vec<pw::Listed> = both.iter().filter(|b| !self.others.contains_key(&b.key) && matches_search(&self.search, &b.name, &b.repo)).cloned().collect();
+                v.sort_by_key(|b| !self.is_new(&b.key));
+                v
             }
         };
         let ranked: Vec<pw::Build> = port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.clone()).unwrap_or_default();
@@ -2376,6 +2455,9 @@ impl App {
                     }
                     if which == Which::Best {
                         badge(ui, "Best for your card", Badge::Ok);
+                    }
+                    if inst.is_none() && self.is_new(&b.key) {
+                        badge(ui, "New", Badge::Ok).on_hover_text("New on Portwatch VI or PortRadar since you last looked");
                     }
                     if matches!(offer, Some(Err(_))) && inst.is_none() {
                         badge(ui, "Not available", Badge::Warn);
@@ -3113,8 +3195,9 @@ fn install_self(sh: &SharedRef, ctx: &egui::Context, u: c::SelfUpdate) -> SelfSt
 }
 
 /// Downloads and unpacks an Other runner. Runs on a worker thread.
-fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Offer) {
-    let ot::Offer::Install { tag, asset, .. } = o else { return };
+/// Returns whether it installed.
+fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Offer) -> bool {
+    let ot::Offer::Install { tag, asset, .. } = o else { return false };
     let dir = ot::folder_for(&b.name);
     set_status(sh, ctx, format!("Downloading {} {tag}...", b.name), Tone::Fg);
     let mut last = Instant::now() - Duration::from_secs(1);
@@ -3138,10 +3221,15 @@ fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Of
             let note = if exe.is_some() { "Press Play to start it." } else { "Choose which exe Play starts." };
             set_status(sh, ctx, format!("{} {tag} installed ({n} files). {note}", b.name), Tone::Good);
             sh.lock().unwrap().other_done.push((b.key.clone(), ot::Installed { name: b.name.clone(), repo: b.repo.clone(), tag: tag.clone(), dir, exe }));
+            ctx.request_repaint();
+            true
         }
-        Err(e) => set_status(sh, ctx, format!("{}: {e}", b.name), Tone::Bad),
+        Err(e) => {
+            set_status(sh, ctx, format!("{}: {e}", b.name), Tone::Bad);
+            ctx.request_repaint();
+            false
+        }
     }
-    ctx.request_repaint();
 }
 
 /// Without GitHub: the notes Hotwire saved last time, else what the folder's BUILD.txt says.
@@ -3435,6 +3523,16 @@ impl eframe::App for App {
         }
         if self.settings.auto_update && self.page != Page::Welcome && self.last_auto.elapsed() > Duration::from_secs(6 * 3600) && !self.busy() {
             self.start_update(&ctx, false);
+        }
+        // Installed Other runners: after the runner in use, so the two never download at once.
+        self.take_other_done();
+        if self.others_at.elapsed() > Duration::from_secs(6 * 3600) {
+            self.others_due = true;
+        }
+        if self.others_due && self.settings.auto_update && self.page != Page::Welcome && !self.busy() {
+            self.others_due = false;
+            self.others_at = Instant::now();
+            self.update_others(&ctx);
         }
         ctx.request_repaint_after(Duration::from_secs(30));
 

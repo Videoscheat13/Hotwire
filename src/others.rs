@@ -303,6 +303,32 @@ fn copy_over(from: &Path, to: &Path) -> Res<usize> {
 }
 
 /// Starts the runner's exe in its own folder.
+/// The runner's exe is open (Windows won't let it be written while it runs), so it can't be updated now.
+pub fn in_use(i: &Installed) -> bool {
+    let Some(rel) = &i.exe else { return false };
+    let exe = i.dir.join(rel);
+    exe.is_file() && fs::OpenOptions::new().write(true).open(&exe).is_err()
+}
+
+/// Which listed runners are new since the lists were last seen. `seen`: the saved list, None
+/// the first time (then nothing counts as new). Returns (new keys, the list to save).
+pub fn new_since(seen: Option<&str>, keys: &[String]) -> (std::collections::BTreeSet<String>, String) {
+    let old: std::collections::BTreeSet<String> = seen.map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
+    let new = if seen.is_some() { keys.iter().filter(|k| !old.contains(*k)).cloned().collect() } else { Default::default() };
+    let mut all = old;
+    all.extend(keys.iter().cloned());
+    (new, all.into_iter().collect::<Vec<_>>().join("\n"))
+}
+
+/// Remembers the listed runners in seen.txt and returns the ones that weren't there before.
+pub fn take_new(keys: &[String]) -> std::collections::BTreeSet<String> {
+    let path = c::app_dir().join("seen.txt");
+    let (new, save) = new_since(fs::read_to_string(&path).ok().as_deref(), keys);
+    let _ = fs::create_dir_all(c::app_dir());
+    let _ = fs::write(&path, save);
+    new
+}
+
 pub fn start(i: &Installed) -> Res<()> {
     let rel = i.exe.as_ref().ok_or("Choose which exe to start first.")?;
     let exe = i.dir.join(rel);
@@ -399,5 +425,17 @@ mod tests {
         assert_eq!(guess_exe(&d), Some(PathBuf::from("Runner Launcher.exe")));
         assert!(folder_for("a/b:c").ends_with("a_b_c"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn marks_new_runners() {
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // First time: nothing is new, everything is remembered.
+        let (new, saved) = new_since(None, &keys(&["a", "b"]));
+        assert!(new.is_empty());
+        // Next time: only "c" is new; "a" left the lists but stays remembered.
+        let (new, saved) = new_since(Some(&saved), &keys(&["b", "c"]));
+        assert_eq!(new.into_iter().collect::<Vec<_>>(), vec!["c"]);
+        assert_eq!(saved, "a\nb\nc");
     }
 }

@@ -24,7 +24,7 @@ const BG: Color32 = Color32::from_rgb(13, 14, 17);
 const CARD: Color32 = Color32::from_rgb(22, 23, 28);
 const BORDER: Color32 = Color32::from_rgb(44, 46, 54);
 const FG: Color32 = Color32::from_rgb(236, 237, 241);
-/// What the "Not checked by Hotwire" badge means.
+/// Shown when hovering Install on a runner that isn't one of Hotwire's own.
 const NOT_CHECKED: &str = "Hotwire knows its own five runners: how to install, update and start them. This one is from someone else. Hotwire only makes sure the download is the exact file on GitHub (its SHA-256) and starts its exe; it hasn't looked at what the runner does. Install only what you trust.";
 const DIM: Color32 = Color32::from_rgb(148, 150, 162);
 const ACCENT: Color32 = Color32::from_rgb(240, 72, 150);
@@ -1837,6 +1837,8 @@ impl App {
         let amd_only = gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
         self.ask_runners(&ctx);
         let suggested = suggested_for(amd_only);
+        let busy = self.busy();
+        let best: Vec<String> = self.welcome_split(&self.merged_lists()).0.into_iter().map(|b| b.name).collect();
         let mut pick: Option<(c::Layer, Option<PathBuf>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(900.0);
@@ -1849,7 +1851,7 @@ impl App {
             );
             ui.add_space(6.0);
             let gpu_line = match &gpu {
-                Some(g) => format!("Your graphics card: {}. Best for it: {}.", g.name, suggested.iter().map(|l| l.name()).collect::<Vec<_>>().join(", ")),
+                Some(g) => format!("Your graphics card: {}. Best for it: {}.", g.name, suggested.iter().map(|l| l.name().to_string()).chain(best.iter().cloned()).collect::<Vec<_>>().join(", ")),
                 None => "Looking at your graphics card...".into(),
             };
             ui.label(RichText::new(gpu_line).color(FG));
@@ -1858,6 +1860,10 @@ impl App {
             order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l) && !c::is_gone(*l)));
             order.extend(c::LAYERS.into_iter().filter(|l| c::is_gone(*l)));
             for (i, l) in order.into_iter().enumerate() {
+                // Other runners that fit the card and score well go right after Hotwire's suggestions.
+                if i == suggested.len() && gpu.is_some() {
+                    self.others_section(ui, busy, Which::Best);
+                }
                 let here: Vec<PathBuf> = found.as_ref().map(|f| f.iter().filter(|(fl, _)| *fl == l).map(|(_, d)| d.clone()).collect()).unwrap_or_default();
                 card_frame(ui, i == 0 && gpu.is_some(), |ui| {
                     ui.horizontal(|ui| {
@@ -1873,7 +1879,10 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if gone {
-                                if !here.is_empty() {
+                                if here.is_empty() {
+                                    let b = egui::Button::new(RichText::new("Install").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
+                                    ui.add_enabled(false, b).on_disabled_hover_text(cant_install(l));
+                                } else {
                                     let b = egui::Button::new(RichText::new("Use copy on PC").font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(84.0, 32.0));
                                     if ui.add(b).on_hover_text(format!("Plays the {} you have. It can't be updated.", l.name())).clicked() {
                                         pick = Some((l, here.first().cloned()));
@@ -1898,8 +1907,8 @@ impl App {
                             }
                         });
                     });
-                    if c::is_gone(l) {
-                        ui.label(RichText::new(format!("{} Hotwire can't download it. A copy you already have still plays.", c::gone_text(l))).color(WARN));
+                    if c::is_gone(l) && !here.is_empty() {
+                        ui.label(RichText::new(format!("{} Your copy still plays, but it won't get updates.", c::gone_text(l))).color(WARN));
                     } else {
                         ui.label(RichText::new(l.blurb()).color(DIM));
                     }
@@ -1917,6 +1926,11 @@ impl App {
             if found.is_none() {
                 ui.label(RichText::new("Looking for runners that are already on this PC...").size(13.0).color(DIM));
             }
+            ui.add_space(16.0);
+            ui.label(RichText::new("More runners").font(semi(20.0)));
+            ui.label(RichText::new("From Portwatch VI and PortRadar, from their own GitHub releases. Not checked by Hotwire: install only what you trust. They're also on the Runners page, under Not installed.").color(DIM));
+            ui.add_space(8.0);
+            self.others_section(ui, busy, Which::More);
             ui.add_space(20.0);
         });
         if let Some((l, dir)) = pick {
@@ -2010,7 +2024,7 @@ impl App {
                     self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide);
                 }
             }
-            self.others_section(ui, busy, true);
+            self.others_section(ui, busy, Which::Mine);
             ui.add_space(26.0);
             ui.label(RichText::new("Not installed").font(semi(22.0)));
             ui.label(
@@ -2032,7 +2046,7 @@ impl App {
                     shown += 1;
                 }
             }
-            shown += self.others_section(ui, busy, false);
+            shown += self.others_section(ui, busy, Which::NotInstalled);
             if shown == 0 && !self.search.trim().is_empty() {
                 ui.label(RichText::new(format!("No runner matches \"{}\".", self.search.trim())).color(DIM));
             }
@@ -2181,7 +2195,7 @@ impl App {
                         .fill(ACCENT)
                         .stroke(Stroke::NONE)
                         .min_size(Vec2::new(72.0, 30.0));
-                    let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { format!("{} Hotwire can't download it.", c::gone_text(l)) };
+                    let why = if busy { "Wait until Hotwire is done, or close the game".to_string() } else { cant_install(l) };
                     let hover = if have { format!("Switches to {}", l.name()) } else { format!("Downloads {} into {} and switches to it", l.name(), root.display()) };
                     if ui.add_enabled(!busy && !(gone && install), b).on_hover_text(hover).on_disabled_hover_text(why).clicked() {
                         *pick = Some((l, Some(root.clone())));
@@ -2205,8 +2219,8 @@ impl App {
                     }
                 });
             });
-            if c::is_gone(l) {
-                ui.label(RichText::new(format!("{} {}", c::gone_text(l), if have { "Your copy still plays, but it won't get updates." } else { "Hotwire can't download it." })).color(WARN));
+            if c::is_gone(l) && have {
+                ui.label(RichText::new(format!("{} Your copy still plays, but it won't get updates.", c::gone_text(l))).color(WARN));
             } else {
                 ui.label(RichText::new(l.blurb()).color(DIM));
             }
@@ -2261,8 +2275,39 @@ impl App {
         });
     }
 
+    /// Portwatch VI's and PortRadar's lists in one, without Hotwire's own runners.
+    fn merged_lists(&self) -> Vec<pw::Listed> {
+        let s = self.shared.lock().unwrap();
+        let ours: Vec<&str> = c::LAYERS.iter().map(|l| l.portwatch_key()).collect();
+        let our_repos: Vec<&str> = c::LAYERS.iter().map(|l| l.repo()).collect();
+        ot::merge(
+            s.port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.listed.as_slice()).unwrap_or(&[]),
+            s.radar.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or(&[]),
+        )
+        .into_iter()
+        .filter(|b| !ours.contains(&b.key.as_str()) && !our_repos.iter().any(|r| r.eq_ignore_ascii_case(&b.repo)))
+        .collect()
+    }
+
+    /// For the Welcome page: (best for this graphics card, the rest). Best: made for the card
+    /// (or no card listed), not known to be undownloadable, and 85 or more on Portwatch VI.
+    fn welcome_split(&self, all: &[pw::Listed]) -> (Vec<pw::Listed>, Vec<pw::Listed>) {
+        let s = self.shared.lock().unwrap();
+        let amd_only = s.gpu.as_ref().is_some_and(|g| g.amd && !g.nvidia);
+        let ranked: &[pw::Build] = s.port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.as_slice()).unwrap_or(&[]);
+        let score = |k: &str| ranked.iter().find(|r| r.key == k).map_or(0.0, |r| r.score);
+        let fits = |b: &pw::Listed| {
+            !matches!(s.offers.get(&b.key), Some(Err(_)) | Some(Ok(None)) | Some(Ok(Some(ot::Offer::Page { .. }))))
+                && (b.gpus.is_empty() || b.gpus.contains(if amd_only { "AMD" } else { "NVIDIA" }))
+        };
+        let (mut best, mut more): (Vec<pw::Listed>, Vec<pw::Listed>) = all.iter().cloned().partition(|b| fits(b) && score(&b.key) >= 85.0);
+        best.sort_by(|a, b| score(&b.key).total_cmp(&score(&a.key)));
+        more.sort_by(|a, b| fits(b).cmp(&fits(a)).then(score(&b.key).total_cmp(&score(&a.key))).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+        (best, more)
+    }
+
     /// Returns how many cards it showed.
-    fn others_section(&mut self, ui: &mut egui::Ui, busy: bool, installed: bool) -> usize {
+    fn others_section(&mut self, ui: &mut egui::Ui, busy: bool, which: Which) -> usize {
         let ctx = ui.ctx().clone();
         self.take_other_done();
         let (port, radar, offers) = {
@@ -2273,7 +2318,7 @@ impl App {
             port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.listed.as_slice()).unwrap_or(&[]),
             radar.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or(&[]),
         );
-        let listed: Vec<pw::Listed> = if installed {
+        let listed: Vec<pw::Listed> = if which == Which::Mine {
             let mut v: Vec<pw::Listed> = self
                 .others
                 .iter()
@@ -2284,6 +2329,8 @@ impl App {
                 .collect();
             v.sort_by_key(|l| l.name.to_ascii_lowercase());
             v
+        } else if which == Which::Best {
+            self.welcome_split(&self.merged_lists()).0
         } else {
             if let Some(Err(e)) = &port {
                 ui.label(RichText::new(format!("Couldn't load Portwatch VI's list: {e}")).size(13.0).color(WARN));
@@ -2297,7 +2344,11 @@ impl App {
                     return 0;
                 }
             }
-            both.iter().filter(|b| !self.others.contains_key(&b.key) && matches_search(&self.search, &b.name, &b.repo)).cloned().collect()
+            if which == Which::More {
+                self.welcome_split(&self.merged_lists()).1
+            } else {
+                both.iter().filter(|b| !self.others.contains_key(&b.key) && matches_search(&self.search, &b.name, &b.repo)).cloned().collect()
+            }
         };
         let ranked: Vec<pw::Build> = port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.ranked.clone()).unwrap_or_default();
         let ours: Vec<&str> = c::LAYERS.iter().map(|l| l.portwatch_key()).collect();
@@ -2323,7 +2374,9 @@ impl App {
                     if !b.gpus.is_empty() {
                         gpu_chips(ui, &b.gpus.split(" · ").collect::<Vec<_>>());
                     }
-                    badge(ui, "Not checked by Hotwire", Badge::Wait).on_hover_text(NOT_CHECKED);
+                    if which == Which::Best {
+                        badge(ui, "Best for your card", Badge::Ok);
+                    }
                     if matches!(offer, Some(Err(_))) && inst.is_none() {
                         badge(ui, "Not available", Badge::Warn);
                     }
@@ -2360,13 +2413,13 @@ impl App {
                                     }
                                 }
                                 Some(Ok(Some(o @ ot::Offer::Install { .. }))) => {
-                                    if ui.add_enabled(!busy, big("Install")).clicked() {
+                                    if ui.add_enabled(!busy, big("Install")).on_hover_text(NOT_CHECKED).clicked() {
                                         act = Some(Act::Install(b.clone(), o.clone()));
                                     }
                                 }
                                 Some(Ok(None)) | Some(Err(_)) => {}
                                 None => {
-                                    if ui.add_enabled(!busy, big("Install")).on_hover_text(format!("Looks up {}'s newest release, then downloads it into {}", b.name, ot::folder_for(&b.name).display())).clicked() {
+                                    if ui.add_enabled(!busy, big("Install")).on_hover_text(format!("Looks up {}'s newest release, then downloads it into {}\n\n{NOT_CHECKED}", b.name, ot::folder_for(&b.name).display())).clicked() {
                                         act = Some(Act::LookUp(b.clone()));
                                     }
                                 }
@@ -2765,7 +2818,7 @@ impl App {
                                                 badge(ui, "Not available", Badge::Warn);
                                             }
                                             _ => {
-                                                if ui.add_enabled(!busy, egui::Button::new("Install")).on_hover_text(format!("Not checked by Hotwire. Looks up {}'s newest release on GitHub and installs it into {}", b.name, ot::folder_for(&b.name).display())).clicked() {
+                                                if ui.add_enabled(!busy, egui::Button::new("Install")).on_hover_text(format!("Looks up {}'s newest release on GitHub and installs it into {}\n\n{NOT_CHECKED}", b.name, ot::folder_for(&b.name).display())).clicked() {
                                                     get_other = Some(pw::Listed { key: b.key.clone(), name: b.name.clone(), repo: repo.clone(), gpus: String::new(), on_portwatch: true, on_radar: false });
                                                 }
                                             }
@@ -2858,6 +2911,24 @@ fn gpu_chips(ui: &mut egui::Ui, labels: &[&str]) {
 }
 
 /// The search box's text is in the runner's name or repository (case ignored); empty matches all.
+/// Which Other runners a list shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    /// Installed: with your runners.
+    Mine,
+    /// The Runners page's Not installed list, filtered by the search box.
+    NotInstalled,
+    /// Welcome page: the ones best for this graphics card.
+    Best,
+    /// Welcome page: all the others.
+    More,
+}
+
+/// Hover text on a greyed-out Install, for a runner whose GitHub page is gone.
+fn cant_install(l: c::Layer) -> String {
+    format!("Can't be installed: {} isn't on GitHub any more.", l.name())
+}
+
 fn matches_search(q: &str, name: &str, repo: &str) -> bool {
     let q = q.trim().to_lowercase();
     q.is_empty() || name.to_lowercase().contains(&q) || repo.to_lowercase().contains(&q)

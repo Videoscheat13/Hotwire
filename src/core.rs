@@ -394,12 +394,60 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn default_root() -> PathBuf {
-    exe_dir().join(layer().folder())
+    default_root_of(layer())
 }
 
-/// Where Hotwire installs runner `l` when no folder is chosen: beside Hotwire.exe.
+static RUNNERS_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// HotwireLauncher\Runners beside Hotwire.exe.
+pub fn default_runners_dir() -> PathBuf {
+    exe_dir().join("HotwireLauncher").join("Runners")
+}
+
+/// The one folder runners are installed into: the player's choice, or HotwireLauncher\Runners.
+pub fn runners_dir() -> PathBuf {
+    RUNNERS_DIR.lock().unwrap().clone().unwrap_or_else(default_runners_dir)
+}
+
+pub fn set_runners_dir(d: Option<PathBuf>) {
+    *RUNNERS_DIR.lock().unwrap() = d;
+}
+
+/// Where Hotwire installs runner `l` when no folder is chosen: in the Runners folder. A copy
+/// Hotwire 1.3 and older put beside Hotwire.exe is still found there.
 pub fn default_root_of(l: Layer) -> PathBuf {
-    exe_dir().join(l.folder())
+    let new = runners_dir().join(l.folder());
+    let old = exe_dir().join(l.folder());
+    if !is_folder(l, &new) && is_folder(l, &old) {
+        old
+    } else {
+        new
+    }
+}
+
+/// Moves a runner's folder to `to`, which must not exist yet (or be empty). Only on the same
+/// drive: it is renamed, so nothing is copied and nothing can be left half moved.
+pub fn move_folder(from: &Path, to: &Path) -> Res<()> {
+    if to.starts_with(from) {
+        return Err(format!("{} is inside {}.", to.display(), from.display()));
+    }
+    if to.exists() {
+        let empty = fs::read_dir(to).map(|mut r| r.next().is_none()).unwrap_or(false);
+        if !empty {
+            return Err(format!("{} already exists. Move or rename it first.", to.display()));
+        }
+        fs::remove_dir(to).map_err(|e| e.to_string())?;
+    }
+    if let Some(p) = to.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    fs::rename(from, to).map_err(|e| {
+        if e.raw_os_error() == Some(17) {
+            format!("{} is on another drive than the Runners folder. Move it yourself, or choose a Runners folder on the same drive in Settings.", from.display())
+        } else {
+            format!("Couldn't move {}: {e}. Close the runner and any window showing that folder, then try again.", from.display())
+        }
+    })
 }
 
 /// %LOCALAPPDATA%\Hotwire: Hotwire's settings, downloads and backups, so only Hotwire.exe
@@ -459,6 +507,8 @@ pub struct Settings {
     pub first: bool,
     /// Runners the player removed from their list (by key). Their files are kept.
     pub hidden: BTreeSet<String>,
+    /// The folder runners are installed into, if the player chose one (else HotwireLauncher\Runners).
+    pub runners_dir: Option<PathBuf>,
 }
 
 impl Settings {
@@ -473,6 +523,8 @@ impl Settings {
         let layer = Layer::from_key(&get("layer").unwrap_or_default());
         set_layer(layer);
         let dirs = LAYERS.iter().filter_map(|l| get(&Self::dir_key(*l)).map(|d| (l.key().to_string(), PathBuf::from(d)))).collect();
+        let runners_dir = get("runnersDir").map(PathBuf::from);
+        set_runners_dir(runners_dir.clone());
         Settings {
             layer: layer.key().into(),
             dirs,
@@ -485,6 +537,7 @@ impl Settings {
             saved_layer: None,
             first,
             hidden: get("hidden").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
+            runners_dir,
         }
     }
 
@@ -506,6 +559,9 @@ impl Settings {
         }
         if !self.hidden.is_empty() {
             m.insert("hidden".into(), self.hidden.iter().cloned().collect::<Vec<_>>().join(","));
+        }
+        if let Some(d) = &self.runners_dir {
+            m.insert("runnersDir".into(), d.display().to_string());
         }
         let _ = fs::create_dir_all(app_dir());
         let _ = write_ini(&Self::file(), &m);
@@ -547,7 +603,7 @@ impl Settings {
 
     /// A runner's folder, chosen or not.
     pub fn root_of(&self, l: Layer) -> PathBuf {
-        self.dir_of(l).cloned().unwrap_or_else(|| exe_dir().join(l.folder()))
+        self.dir_of(l).cloned().unwrap_or_else(|| default_root_of(l))
     }
 }
 
@@ -652,9 +708,12 @@ pub fn find_existing_larp_folders() -> Vec<PathBuf> {
 
 /// Every runner folder on this PC that Hotwire can find, with its runner, newest first.
 pub fn find_runner_folders() -> Vec<(Layer, PathBuf)> {
-    // Other runners are built on these runners and look like them, but aren't a copy of one.
+    // Other runners are built on these runners and look like them, but aren't a copy of one. In
+    // the Runners folder, only the folders named after Hotwire's own runners are theirs.
     let others = exe_dir().join("Other runners");
-    find_folders(&LAYERS).into_iter().filter(|d| !d.starts_with(&others)).filter_map(|d| LAYERS.into_iter().find(|l| is_folder(*l, &d)).map(|l| (l, d))).collect()
+    let rd = runners_dir();
+    let other = |d: &PathBuf| d.starts_with(&others) || (d.starts_with(&rd) && !LAYERS.iter().any(|l| *d == rd.join(l.folder())));
+    find_folders(&LAYERS).into_iter().filter(|d| !other(d)).filter_map(|d| LAYERS.into_iter().find(|l| is_folder(*l, &d)).map(|l| (l, d))).collect()
 }
 
 /// Folders that can hold saves to copy in: LARP and VODKA folders, and the data folders VODKA's
@@ -677,6 +736,7 @@ fn find_folders(layers: &[Layer]) -> Vec<PathBuf> {
         }
     }
     roots.push(exe_dir());
+    roots.push(runners_dir());
     for letter in b'C'..=b'Z' {
         for n in ["Games", "Larp", "LARP"] {
             roots.push(PathBuf::from(format!("{}:\\{}", letter as char, n)));

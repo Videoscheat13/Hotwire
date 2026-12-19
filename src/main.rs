@@ -1541,6 +1541,30 @@ impl App {
                         });
                     });
                     ui.add_space(12.0);
+                    card(ui, "Runners folder", |ui| {
+                        ui.label(RichText::new(c::runners_dir().display().to_string()).color(FG));
+                        ui.label(RichText::new("New runners are installed here, each in its own folder. Runners you already have stay where they are: Move to Runners folder, on the Runners page, brings them here.").size(13.0).color(DIM));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!busy, egui::Button::new("Choose...")).clicked() {
+                                if let Some(d) = rfd::FileDialog::new().set_title("Where should Hotwire install runners?").pick_folder() {
+                                    self.settings.runners_dir = Some(d.clone());
+                                    c::set_runners_dir(Some(d));
+                                    self.settings.save();
+                                }
+                            }
+                            if ui.button("Open").clicked() {
+                                let d = c::runners_dir();
+                                let _ = std::fs::create_dir_all(&d);
+                                c::open_path(&d);
+                            }
+                            if self.settings.runners_dir.is_some() && ui.button("Use the default").on_hover_text(c::default_runners_dir().display().to_string()).clicked() {
+                                self.settings.runners_dir = None;
+                                c::set_runners_dir(None);
+                                self.settings.save();
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
                     card(ui, "Game", |ui| {
                         let g = self.info.game.as_ref().map(|g| g.join(c::GAME_EXE).display().to_string()).unwrap_or_else(|| "not set".into());
                         ui.label(RichText::new(g).font(mono(13.0)));
@@ -2019,6 +2043,7 @@ impl App {
         let mut pick: Option<(c::Layer, Option<PathBuf>)> = None;
         // (runner, true: take it off the list; false: put it back)
         let mut hide: Option<(c::Layer, bool)> = None;
+        let mut mv: Option<c::Layer> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(860.0);
             page_title(ui, "Runners", "Hotwire installs, updates and starts the runner you pick. Each keeps its own folder, saves and settings, so you can switch back and forth.");
@@ -2030,7 +2055,7 @@ impl App {
             self.busy_line(ui);
             for l in c::LAYERS {
                 if self.is_mine(l) {
-                    self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide);
+                    self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide, &mut mv);
                 }
             }
             self.others_section(ui, busy, Which::Mine);
@@ -2051,7 +2076,7 @@ impl App {
             let mut shown = 0;
             for l in c::LAYERS {
                 if !self.is_mine(l) && matches_search(&self.search, l.name(), l.repo()) {
-                    self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide);
+                    self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide, &mut mv);
                     shown += 1;
                 }
             }
@@ -2067,6 +2092,32 @@ impl App {
         if let Some((l, dir)) = pick {
             self.use_runner(&ctx, l, dir);
         }
+        if let Some(l) = mv {
+            let from = self.settings.root_of(l);
+            let to = c::runners_dir().join(l.folder());
+            if self.confirm_move(l.name(), &from, &to) {
+                match c::move_folder(&from, &to) {
+                    Ok(()) => {
+                        self.settings.set_dir_of(l, to.clone());
+                        self.settings.save();
+                        if l == c::layer() {
+                            self.refresh_info();
+                        }
+                        set_status(&self.shared, &ctx, format!("Moved {} to {}.", l.name(), to.display()), Tone::Good);
+                    }
+                    Err(e) => move_failed(&e),
+                }
+            }
+        }
+    }
+
+    fn confirm_move(&self, name: &str, from: &std::path::Path, to: &std::path::Path) -> bool {
+        rfd::MessageDialog::new()
+            .set_title("Hotwire")
+            .set_description(format!("Move {name} to the Runners folder?\n\nFrom: {}\nTo: {}\n\nEverything in it moves along: settings, saves, shader cache and mods.", from.display(), to.display()))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
     }
 
     /// Use or install a runner from the Runners or Port status page: `dir` is the folder it is
@@ -2171,6 +2222,7 @@ impl App {
         found: &Option<Vec<(c::Layer, PathBuf)>>,
         pick: &mut Option<(c::Layer, Option<PathBuf>)>,
         hide: &mut Option<(c::Layer, bool)>,
+        mv: &mut Option<c::Layer>,
     ) {
         let mine = self.is_mine(l);
         let cur = l == c::layer();
@@ -2242,7 +2294,12 @@ impl App {
             } else {
                 "Not installed".to_string()
             };
-            ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
+                if have && !root.starts_with(c::runners_dir()) && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", c::runners_dir().join(l.folder()).display())).clicked() {
+                    *mv = Some(l);
+                }
+            });
             if let Some(Ok(r)) = port {
                 if let Some((i, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", i + 1, b.score, b.reached, b.testers)).size(13.0).color(DIM));
@@ -2440,6 +2497,7 @@ impl App {
             Folder(String),
             Remove(String),
             Page(String),
+            Move(String),
         }
         let mut act: Option<Act> = None;
         let mut shown = 0;
@@ -2518,7 +2576,14 @@ impl App {
                     _ => None,
                 };
                 if let Some((t, col)) = line {
-                    ui.label(RichText::new(t).size(13.0).color(col));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t).size(13.0).color(col));
+                        if let Some(i) = &inst {
+                            if !i.dir.starts_with(c::runners_dir()) && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", ot::folder_for(&i.name).display())).clicked() {
+                                act = Some(Act::Move(b.key.clone()));
+                            }
+                        }
+                    });
                 }
                 if let Some((n, r)) = ranked.iter().enumerate().find(|(_, r)| r.key == b.key) {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, r.score, r.reached, r.testers)).size(13.0).color(DIM));
@@ -2569,6 +2634,26 @@ impl App {
                 }
             }
             Act::Remove(key) => self.remove_other(&ctx, &key),
+            Act::Move(key) => {
+                let Some(i) = self.others.get(&key).cloned() else { return shown };
+                let to = ot::folder_for(&i.name);
+                if ot::in_use(&i) {
+                    move_failed(&format!("{} is open. Close it first.", i.name));
+                } else if self.confirm_move(&i.name, &i.dir, &to) {
+                    match c::move_folder(&i.dir, &to) {
+                        Ok(()) => {
+                            if let Some(o) = self.others.get_mut(&key) {
+                                o.dir = to.clone();
+                            }
+                            ot::save(&self.others);
+                            // Hotwire 1.3's "Other runners" folder goes once it is empty.
+                            let _ = std::fs::remove_dir(c::exe_dir().join("Other runners"));
+                            set_status(&self.shared, &ctx, format!("Moved {} to {}.", i.name, to.display()), Tone::Good);
+                        }
+                        Err(e) => move_failed(&e),
+                    }
+                }
+            }
         }
         shown
     }
@@ -3004,6 +3089,10 @@ enum Which {
     Best,
     /// Welcome page: all the others.
     More,
+}
+
+fn move_failed(e: &str) {
+    rfd::MessageDialog::new().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(e).show();
 }
 
 /// Hover text on a greyed-out Install, for a runner whose GitHub page is gone.

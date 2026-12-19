@@ -89,11 +89,18 @@ pub fn save(s: &State) {
     }
 }
 
-/// Where a runner goes: "Other runners\<name>" next to Hotwire.
+/// Where a runner goes: "<Runners folder>\<name>", beside Hotwire's own runners. A name one of
+/// those already uses gets " (other)" added.
 pub fn folder_for(name: &str) -> PathBuf {
     let safe: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_. ".contains(ch) { ch } else { '_' }).collect();
-    let safe = safe.trim().trim_matches('.').to_string();
-    c::exe_dir().join("Other runners").join(if safe.is_empty() { "runner".into() } else { safe })
+    let mut safe = safe.trim().trim_matches('.').to_string();
+    if safe.is_empty() {
+        safe = "runner".into();
+    }
+    if c::LAYERS.iter().any(|l| l.folder().eq_ignore_ascii_case(&safe)) {
+        safe.push_str(" (other)");
+    }
+    c::runners_dir().join(safe)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +431,8 @@ mod tests {
         fs::write(d.join("Runner Launcher.exe"), "x").unwrap();
         assert_eq!(guess_exe(&d), Some(PathBuf::from("Runner Launcher.exe")));
         assert!(folder_for("a/b:c").ends_with("a_b_c"));
+        assert!(folder_for("vodka").ends_with("vodka (other)"));
+        assert!(folder_for("bandaid").starts_with(c::runners_dir()));
         let _ = fs::remove_dir_all(&d);
     }
 

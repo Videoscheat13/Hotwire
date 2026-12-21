@@ -2,6 +2,7 @@
 //! Hotwire: an auto-updating launcher for LARP (https://github.com/larpcity/larp) and the runners
 //! built on it or on VIctory: Larp-AMD, VODKA, ReVIctory and VIctory Bogdy.
 
+mod catalog;
 mod core;
 mod icon;
 mod others;
@@ -433,6 +434,10 @@ impl App {
         let sh = self.shared.clone();
         let installed: Vec<(String, String)> = self.others.iter().map(|(k, i)| (k.clone(), i.repo.clone())).collect();
         thread::spawn(move || {
+            // Hotwire's runner list first: it can move a runner to another repository.
+            if catalog::refresh() == Ok(true) {
+                ctx.request_repaint();
+            }
             let nvidia = sh.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
             for (key, repo) in installed {
                 let r = ot::look_up(&repo, nvidia);
@@ -1890,8 +1895,9 @@ impl App {
             ui.label(RichText::new(gpu_line).color(FG));
             ui.add_space(14.0);
             let mut order: Vec<c::Layer> = suggested.to_vec();
-            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l) && !c::is_gone(*l)));
-            order.extend(c::LAYERS.into_iter().filter(|l| c::is_gone(*l)));
+            let listed = |l: &c::Layer| !catalog::retired(*l) || self.is_mine(*l);
+            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l) && !c::is_gone(*l) && listed(l)));
+            order.extend(c::LAYERS.into_iter().filter(|l| !suggested.contains(l) && c::is_gone(*l) && listed(l)));
             for (i, l) in order.into_iter().enumerate() {
                 // Other runners that fit the card and score well go right after Hotwire's suggestions.
                 if i == suggested.len() && gpu.is_some() {
@@ -2075,7 +2081,7 @@ impl App {
             ui.add_space(10.0);
             let mut shown = 0;
             for l in c::LAYERS {
-                if !self.is_mine(l) && matches_search(&self.search, l.name(), l.repo()) {
+                if !self.is_mine(l) && !catalog::retired(l) && matches_search(&self.search, l.name(), l.repo()) {
                     self.builtin_card(ui, l, busy, &suggested, &port, &found, &mut pick, &mut hide, &mut mv);
                     shown += 1;
                 }
@@ -2409,10 +2415,10 @@ impl App {
         let s = self.shared.lock().unwrap();
         let ours: Vec<&str> = c::LAYERS.iter().map(|l| l.portwatch_key()).collect();
         let our_repos: Vec<&str> = c::LAYERS.iter().map(|l| l.repo()).collect();
-        ot::merge(
+        catalog::adjust(ot::merge(
             s.port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.listed.as_slice()).unwrap_or(&[]),
             s.radar.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or(&[]),
-        )
+        ))
         .into_iter()
         .filter(|b| !ours.contains(&b.key.as_str()) && !our_repos.iter().any(|r| r.eq_ignore_ascii_case(&b.repo)))
         .collect()
@@ -2444,10 +2450,10 @@ impl App {
             let s = self.shared.lock().unwrap();
             (s.port.clone(), s.radar.clone(), s.offers.clone())
         };
-        let both = ot::merge(
+        let both = catalog::adjust(ot::merge(
             port.as_ref().and_then(|p| p.as_ref().ok()).map(|r| r.listed.as_slice()).unwrap_or(&[]),
             radar.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or(&[]),
-        );
+        ));
         let listed: Vec<pw::Listed> = if which == Which::Mine {
             let mut v: Vec<pw::Listed> = self
                 .others
@@ -2585,6 +2591,8 @@ impl App {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, r.score, r.reached, r.testers)).size(13.0).color(DIM));
                 } else if b.on_radar && !b.on_portwatch {
                     ui.label(RichText::new("Listed on PortRadar. No test reports on Portwatch VI yet.").size(13.0).color(DIM));
+                } else if catalog::is_added(&b.key) {
+                    ui.label(RichText::new("On Hotwire's runner list. No test reports on Portwatch VI yet.").size(13.0).color(DIM));
                 }
             });
             ui.add_space(8.0);
@@ -3141,7 +3149,7 @@ fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
 fn suggested_for(amd_only: bool) -> Vec<c::Layer> {
     use c::Layer::*;
     let pref: &[c::Layer] = if amd_only { &[LarpAmd, Larp, Bogdy, ReVictory] } else { &[Vodka, Larp, LarpAmd, ReVictory] };
-    pref.iter().copied().filter(|l| !c::is_gone(*l)).take(3).collect()
+    pref.iter().copied().filter(|l| !c::is_gone(*l) && !catalog::retired(*l)).take(3).collect()
 }
 
 /// One sidebar entry; returns true when clicked.
@@ -3680,6 +3688,7 @@ fn main() -> eframe::Result {
     // Remember where we were started from, and remove what a self-update left behind.
     c::cleanup_old_self();
     c::load_gone();
+    catalog::load_cached();
     if std::env::args().any(|a| a == "--selftest") {
         selftest();
         return Ok(());

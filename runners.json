@@ -1,0 +1,11 @@
+{
+  "runners": {
+    "larp": {"name": "LARP", "repo": "larpcity/larp", "blurb": "LarpCity's layer. NVIDIA and AMD builds, and test builds."},
+    "larp-amd": {"name": "Larp-AMD", "repo": "iceboerg00/larp-amd", "blurb": "A fork of LARP made for AMD Radeon RX 6000 and newer. Works on NVIDIA and Intel too."},
+    "vodka": {"name": "VODKA", "repo": "skuza-oss/vodka", "blurb": "skuza's fork of LARP for NVIDIA RTX cards only. Hotwire adds its runtimes."},
+    "revictory": {"name": "ReVIctory", "repo": "ReTerryDavis/ReVIctory", "blurb": "Built on VIctory, for AMD and NVIDIA. Opens its own launcher, with its own settings."},
+    "bogdy": {"name": "VIctory Bogdy", "repo": "ByBogdy/victory-bogdy", "blurb": "Built on VIctory, for AMD Radeon RX 6000 and newer (NVIDIA experimental). Needs PowerShell 7."}
+  },
+  "add": [],
+  "remove": []
+}

@@ -111,6 +111,12 @@ fn mark_gone_bits(l: Layer, gone: bool) {
     }
 }
 
+/// Its repository changed: ask GitHub about it again.
+pub fn forget_gone(l: Layer) {
+    GONE.fetch_and(!bit(l), Ordering::Relaxed);
+    SEEN.fetch_and(!bit(l), Ordering::Relaxed);
+}
+
 /// GitHub said this runner's repository doesn't exist (any more).
 pub fn is_gone(l: Layer) -> bool {
     GONE.load(Ordering::Relaxed) & bit(l) != 0
@@ -203,6 +209,9 @@ impl Layer {
         }
     }
     pub fn name(self) -> &'static str {
+        if let Some(n) = crate::catalog::name(self) {
+            return n;
+        }
         match self {
             Layer::Larp => "LARP",
             Layer::LarpAmd => "Larp-AMD",
@@ -213,6 +222,9 @@ impl Layer {
     }
     /// One line for the runner list.
     pub fn blurb(self) -> &'static str {
+        if let Some(b) = crate::catalog::blurb(self) {
+            return b;
+        }
         match self {
             Layer::Larp => "LarpCity's layer. NVIDIA and AMD builds, and test builds.",
             Layer::LarpAmd => "A fork of LARP made for AMD Radeon RX 6000 and newer. Works on NVIDIA and Intel too.",
@@ -223,6 +235,9 @@ impl Layer {
     }
     /// The graphics cards it is made for, as chips on the runner list.
     pub fn gpus(self) -> &'static [&'static str] {
+        if let Some(g) = crate::catalog::gpus(self) {
+            return g;
+        }
         match self {
             Layer::Larp => &["NVIDIA", "AMD"],
             Layer::LarpAmd => &["AMD", "NVIDIA", "Intel"],
@@ -233,6 +248,9 @@ impl Layer {
     }
     /// Which cards it is meant for: shown on the runner list.
     pub fn cards(self) -> &'static str {
+        if let Some(c) = crate::catalog::cards(self) {
+            return c;
+        }
         match self {
             Layer::Larp => "NVIDIA · AMD",
             Layer::LarpAmd => "AMD · NVIDIA · Intel",
@@ -253,8 +271,12 @@ impl Layer {
     pub fn hotwire_starts(self) -> bool {
         self.kind() != Kind::Own
     }
-    /// Where its releases are published.
+    /// Where its releases are published: Hotwire's runner list can move it.
     pub fn repo(self) -> &'static str {
+        crate::catalog::repo(self).unwrap_or(self.builtin_repo())
+    }
+    /// The repository built into this version of Hotwire.
+    pub fn builtin_repo(self) -> &'static str {
         match self {
             Layer::Larp => "larpcity/larp",
             Layer::LarpAmd => "iceboerg00/larp-amd",

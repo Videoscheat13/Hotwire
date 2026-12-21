@@ -56,6 +56,7 @@ In Steam: **Games → Add a Non-Steam Game**, pick Hotwire.exe, and paste the op
 - **Backs up first**: the files an update replaces are saved, and **Restore previous version** puts them back.
 - **Updates your Other runners too**: with the same setting, the Other runners you've installed are updated to their newest release (SHA-256 checked, your own files and chosen exe kept). One that is open is left until it's closed.
 - **Updates itself**: Hotwire checks for a newer Hotwire too, and can install it by itself.
+- **Reads its runner list from this repository**: [`runners.json`](runners.json) can give Hotwire's own runners a new name, repository, description or graphics cards (`gpus`), retire one (`"retired": true` takes it off the lists to install; a copy you have keeps working), add runners to the Other runners list (`add`: `name`, `repo`, `gpus`) or take repositories off it (`remove`). Hotwire fetches it on startup and keeps the last copy, so a change here reaches everyone without a new Hotwire. How a runner is installed and started stays in Hotwire itself, so a new runner of that kind still needs a new version.
 - **Starts the game** as Xbox Series X or S, with the frame rate and intro video setting you pick.
 - **Shows what's there**: game folder, version, DLSS/FSR files (or VODKA's runtimes) and GPU driver. Click that row to see each file and add a missing one.
 - **Release notes**: what changed in the last releases of your runner.

@@ -52,7 +52,7 @@ In Steam: **Games → Add a Non-Steam Game**, pick Hotwire.exe, and paste the op
 
 ## What it does
 
-- **Updates your runner**: checks on startup and every 6 hours (you can turn this off), downloads the build for your card (for LARP: NVIDIA, AMD, or the newest test build), checks its SHA-256 and installs it. Your saves, settings, shader cache and mods are kept.
+- **Updates your runner**: checks on startup and every 6 hours (you can turn this off), downloads the build for your card (for LARP: NVIDIA, AMD, or the newest test build), checks its SHA-256 and installs it. Your saves, settings, shader cache and mods are kept. Every runner can be set to its newest test build instead (Settings → Updates → Build, or **Get test builds** on the Release notes page when the newest release is one); back on stable, a newer test build you have is kept until the stable build catches up.
 - **Backs up first**: the files an update replaces are saved, and **Restore previous version** puts them back.
 - **Updates your Other runners too**: with the same setting, the Other runners you've installed are updated to their newest release (SHA-256 checked, your own files and chosen exe kept). One that is open is left until it's closed.
 - **Updates itself**: Hotwire checks for a newer Hotwire too, and can install it by itself.

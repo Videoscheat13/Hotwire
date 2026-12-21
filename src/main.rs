@@ -1593,7 +1593,19 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Build").color(DIM));
                             if l != c::Layer::Larp {
-                                ui.label(c::channel(&self.settings.channel).label);
+                                let mut test = c::wants_test(l);
+                                let label = |t: bool| c::channel_for(l, "").label.replace(" (newest test)", "").replace(" (stable)", "") + if t { " (newest test)" } else { " (stable)" };
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    egui::ComboBox::from_id_salt("build").width(260.0).selected_text(label(test)).show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut test, false, label(false));
+                                        ui.selectable_value(&mut test, true, label(true)).on_hover_text("Also pre-releases: the newest build there is. Test builds may have problems.");
+                                    });
+                                });
+                                if test != c::wants_test(l) {
+                                    self.settings.set_test(l, test);
+                                    self.settings.save();
+                                    self.start_update(&ctx, false);
+                                }
                                 return;
                             }
                             let before = self.settings.channel.clone();
@@ -2720,6 +2732,22 @@ impl App {
             ui.add_space(10.0);
             if rels.is_empty() {
                 ui.label(RichText::new("Loading the releases...").color(DIM));
+            }
+            // The newest release is a test build the player doesn't get: offer it.
+            let ch = c::channel(&self.settings.channel);
+            if let Some(r) = rels.first().filter(|r| r.pre && !ch.pre && installed.as_deref() != Some(r.tag.as_str())) {
+                card_frame(ui, false, |ui| {
+                    ui.label(RichText::new(format!("{} is a test build. You get the stable builds now.", r.tag)).color(FG));
+                    ui.label(RichText::new("Test builds may have problems. If one does, Settings → Updates → Restore previous version puts your build back.").size(13.0).color(DIM));
+                    ui.add_space(6.0);
+                    let b = ui.add_enabled(!busy, egui::Button::new("Get test builds"));
+                    if b.on_hover_text(format!("Installs {} now, and from then on the newest test build. Settings → Updates → Build takes you back to stable.", r.tag)).on_disabled_hover_text("Wait until Hotwire is done.").clicked() {
+                        self.settings.set_test(c::layer(), true);
+                        self.settings.save();
+                        self.start_update(&ctx, false);
+                    }
+                });
+                ui.add_space(8.0);
             }
             for (i, r) in rels.iter().enumerate() {
                 let mut head = format!("{}   ·   {}", r.tag, r.date);

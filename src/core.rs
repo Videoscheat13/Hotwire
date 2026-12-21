@@ -373,13 +373,40 @@ pub const OTHER_CHANNELS: [Channel; 4] = [
     Channel { key: "bogdy", label: "VIctory Bogdy (stable)", layer: Layer::Bogdy, amd: true, pre: false },
 ];
 
-/// The build to install: the chosen LARP channel, or the chosen runner's only build.
+/// The other runners' test builds: their newest release, pre-releases included.
+pub const OTHER_TEST_CHANNELS: [Channel; 4] = [
+    Channel { key: "larp-amd-test", label: "Larp-AMD (newest test)", layer: Layer::LarpAmd, amd: true, pre: true },
+    Channel { key: "vodka-test", label: "VODKA (newest test)", layer: Layer::Vodka, amd: false, pre: true },
+    Channel { key: "revictory-test", label: "ReVIctory (newest test)", layer: Layer::ReVictory, amd: false, pre: true },
+    Channel { key: "bogdy-test", label: "VIctory Bogdy (newest test)", layer: Layer::Bogdy, amd: true, pre: true },
+];
+
+/// The runners (other than LARP) the player gets test builds of, one bit each.
+static TEST_BUILDS: AtomicU8 = AtomicU8::new(0);
+
+pub fn wants_test(l: Layer) -> bool {
+    TEST_BUILDS.load(Ordering::Relaxed) & bit(l) != 0
+}
+
+fn set_wants_test(l: Layer, on: bool) {
+    if on {
+        TEST_BUILDS.fetch_or(bit(l), Ordering::Relaxed);
+    } else {
+        TEST_BUILDS.fetch_and(!bit(l), Ordering::Relaxed);
+    }
+}
+
+/// The build to install: the chosen LARP channel, or the chosen runner's build (stable, or its
+/// newest test build when the player asked for those).
 pub fn channel(key: &str) -> &'static Channel {
     channel_for(layer(), key)
 }
 
 pub fn channel_for(l: Layer, key: &str) -> &'static Channel {
     if let Some(c) = l.only_channel() {
+        if wants_test(l) {
+            return OTHER_TEST_CHANNELS.iter().find(|t| t.layer == l).unwrap_or(c);
+        }
         return c;
     }
     CHANNELS.iter().find(|c| c.key == key).unwrap_or(&CHANNELS[0])
@@ -531,6 +558,8 @@ pub struct Settings {
     pub hidden: BTreeSet<String>,
     /// The folder runners are installed into, if the player chose one (else HotwireLauncher\Runners).
     pub runners_dir: Option<PathBuf>,
+    /// Runners other than LARP whose test builds the player wants (by key).
+    pub test_builds: BTreeSet<String>,
 }
 
 impl Settings {
@@ -547,6 +576,10 @@ impl Settings {
         let dirs = LAYERS.iter().filter_map(|l| get(&Self::dir_key(*l)).map(|d| (l.key().to_string(), PathBuf::from(d)))).collect();
         let runners_dir = get("runnersDir").map(PathBuf::from);
         set_runners_dir(runners_dir.clone());
+        let test_builds: BTreeSet<String> = get("testBuilds").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+        for l in LAYERS {
+            set_wants_test(l, l != Layer::Larp && test_builds.contains(l.key()));
+        }
         Settings {
             layer: layer.key().into(),
             dirs,
@@ -560,7 +593,27 @@ impl Settings {
             first,
             hidden: get("hidden").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
             runners_dir,
+            test_builds,
         }
+    }
+
+    /// Test builds on or off for a runner: for LARP its channel, for the others their own choice.
+    pub fn set_test(&mut self, l: Layer, on: bool) {
+        if l == Layer::Larp {
+            let amd = self.channel.starts_with("amd");
+            self.channel = match (amd, on) {
+                (true, true) => "amd-test",
+                (true, false) => "amd",
+                (false, true) => "nvidia-test",
+                (false, false) => "nvidia",
+            }
+            .into();
+        } else if on {
+            self.test_builds.insert(l.key().into());
+        } else {
+            self.test_builds.remove(l.key());
+        }
+        set_wants_test(l, l != Layer::Larp && on);
     }
 
     pub fn save(&self) {
@@ -584,6 +637,9 @@ impl Settings {
         }
         if let Some(d) = &self.runners_dir {
             m.insert("runnersDir".into(), d.display().to_string());
+        }
+        if !self.test_builds.is_empty() {
+            m.insert("testBuilds".into(), self.test_builds.iter().cloned().collect::<Vec<_>>().join(","));
         }
         let _ = fs::create_dir_all(app_dir());
         let _ = write_ini(&Self::file(), &m);
@@ -2426,6 +2482,17 @@ mod tests {
             published_at: Some(date.into()),
             assets: vec![Asset { name: asset.into(), browser_download_url: String::new(), size: 1, digest: None }],
         }
+    }
+
+    #[test]
+    fn vodka_test_builds() {
+        let list = vec![rel("v0.9.0-rc.4", true, "2026-12-21", "vodka-win64.zip"), rel("v0.8.1", false, "2026-12-19", "vodka-win64.zip")];
+        let stable = OTHER_CHANNELS.iter().find(|c| c.layer == Layer::Vodka).unwrap();
+        let test = OTHER_TEST_CHANNELS.iter().find(|c| c.layer == Layer::Vodka).unwrap();
+        assert_eq!(find_latest(&list, stable).unwrap().release.tag_name, "v0.8.1");
+        assert_eq!(find_latest(&list, test).unwrap().release.tag_name, "v0.9.0-rc.4");
+        // Back on stable with the test build installed: it's kept until stable catches up.
+        assert!(parse_version("v0.9.0-rc.4") > parse_version("v0.8.1"));
     }
 
     #[test]

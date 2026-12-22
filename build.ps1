@@ -18,6 +18,9 @@ if (-not $mingw) {
 if (-not $mingw) { throw 'MinGW-w64 not found. Install it: winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e' }
 $env:Path = "$mingw;$env:Path"
 
+# Keep your user folder (and so your Windows name) out of the exe.
+$env:RUSTFLAGS = "$env:RUSTFLAGS --remap-path-prefix=$env:USERPROFILE=~".Trim()
+
 Push-Location $here
 try {
     # cargo writes its progress to stderr; Windows PowerShell would treat that as an error.

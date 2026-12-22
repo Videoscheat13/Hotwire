@@ -4,6 +4,7 @@
 
 mod catalog;
 mod core;
+mod dialog;
 mod icon;
 mod others;
 mod portwatch;
@@ -378,6 +379,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_style(&cc.egui_ctx);
+        dialog::set_owner(cc);
         let shared: SharedRef = Arc::default();
         {
             let sh = shared.clone();
@@ -483,7 +485,7 @@ impl App {
         if self.settings.dir().is_none() {
             let mut chosen = None;
             for d in c::find_existing_larp_folders() {
-                let r = rfd::MessageDialog::new()
+                let r = dialog::message()
                     .set_title("Hotwire")
                     .set_level(rfd::MessageLevel::Info)
                     .set_description(format!(
@@ -523,7 +525,7 @@ impl App {
             _ => None,
         };
         if let Some(w) = warn {
-            let r = rfd::MessageDialog::new()
+            let r = dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("{w}\n\nSwitch to {} anyway?", to.name()))
@@ -541,7 +543,7 @@ impl App {
             let found = c::find_existing_larp_folders();
             let mut chosen = None;
             for d in found {
-                let r = rfd::MessageDialog::new()
+                let r = dialog::message()
                     .set_title("Hotwire")
                     .set_description(format!("Found a {} folder:\n\n{}\n\nUse it?", to.name(), d.display()))
                     .set_buttons(rfd::MessageButtons::YesNo)
@@ -552,7 +554,7 @@ impl App {
                 }
             }
             if chosen.is_none() {
-                chosen = rfd::FileDialog::new()
+                chosen = dialog::file()
                     .set_title(format!("Choose a folder to install {} into (an empty one, outside the game folder)", to.name()))
                     .pick_folder();
             }
@@ -744,7 +746,7 @@ impl App {
             return None;
         }
         loop {
-            let mut dlg = rfd::FileDialog::new().set_title(format!("Select the game folder (with {})", c::GAME_EXE));
+            let mut dlg = dialog::file().set_title(format!("Select the game folder (with {})", c::GAME_EXE));
             if let Some(g) = c::game_dir(&root) {
                 dlg = dlg.set_directory(g);
             }
@@ -754,7 +756,7 @@ impl App {
                 self.refresh_info();
                 return Some(sel);
             }
-            rfd::MessageDialog::new()
+            dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("{} is not in:\n{}\n\nPick the folder of the Xbox Series game.", c::GAME_EXE, sel.display()))
@@ -767,7 +769,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let mut dlg = rfd::FileDialog::new().set_title(format!("Choose your {} folder (with {}), or an empty folder to install into", ln(), c::layer().exe_rel()));
+        let mut dlg = dialog::file().set_title(format!("Choose your {} folder (with {}), or an empty folder to install into", ln(), c::layer().exe_rel()));
         let cur = self.root();
         if cur.is_dir() {
             dlg = dlg.set_directory(&cur);
@@ -777,7 +779,7 @@ impl App {
             d = d.join(c::layer().folder());
         }
         if !c::is_larp_folder(&d) {
-            let r = rfd::MessageDialog::new()
+            let r = dialog::message()
                 .set_title("Hotwire")
                 .set_description(format!("There is no {0} in:\n{1}\n\nInstall {0} into this folder?", ln(), d.display()))
                 .set_buttons(rfd::MessageButtons::YesNo)
@@ -848,7 +850,7 @@ impl App {
             Some(t) => format!("The folder Hotwire uses has an older save, from {}.", c::ago(t)),
             None => "The folder Hotwire uses has no saves yet.".into(),
         };
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title("Hotwire: your saves")
             .set_level(rfd::MessageLevel::Info)
             .set_description(format!(
@@ -882,12 +884,12 @@ impl App {
         if self.busy() {
             return;
         }
-        let Some(mut d) = rfd::FileDialog::new().set_title("Choose the old LARP or VODKA folder that has your saves").pick_folder() else { return };
+        let Some(mut d) = dialog::file().set_title("Choose the old LARP or VODKA folder that has your saves").pick_folder() else { return };
         if !c::has_saves(&d) && c::has_saves(&d.join("Larp")) {
             d = d.join("Larp");
         }
         if !c::has_saves(&d) {
-            rfd::MessageDialog::new()
+            dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("There are no saves in:\n{}\n\nPick a LARP or VODKA folder (the one with data in it).", d.display()))
@@ -897,7 +899,7 @@ impl App {
         }
         let s = c::saves_summary(&d);
         let when = s.newest.map(c::ago).unwrap_or_else(|| "unknown".into());
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title("Hotwire: your saves")
             .set_description(format!(
                 "Copy the saves from:\n{}\n(last saved {when})\n\ninto the folder Hotwire uses? Save files it replaces are backed up first.",
@@ -915,7 +917,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title("Hotwire")
             .set_description(format!(
                 "Put {tag} back?\n\nAutomatic updates will be turned off, or Hotwire would install the newer version again. You can turn them back on in Settings."
@@ -954,7 +956,7 @@ impl App {
             // vodka.exe nvprofile picks the size itself.
             0
         } else {
-            let r = rfd::MessageDialog::new()
+            let r = dialog::message()
                 .set_title("NVIDIA shader heap fix")
                 .set_description("Does your NVIDIA card have 12 GB of video memory (VRAM) or more?\n\nYes = 12 GB or more\nNo = 8 to 10 GB")
                 .set_buttons(rfd::MessageButtons::YesNoCancel)
@@ -983,7 +985,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title("Clear shader cache")
             .set_level(rfd::MessageLevel::Warning)
             .set_description(format!(
@@ -1015,7 +1017,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title(format!("Reset {} settings", ln()))
             .set_description(format!(
                 "Put {name}'s settings (the F10 menu) back to default?\n\nYour current settings are copied to {} first. Saves and options.ini aren't touched.",
@@ -1040,7 +1042,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title(format!("Repair {} files", ln()))
             .set_description(format!(
                 "Download {name} {tag} again and put back every file that is missing or damaged?\n\nThe rest stays as it is. Your shader cache, saves and settings aren't touched."
@@ -1180,11 +1182,11 @@ impl App {
             self.show_dlls = false;
         }
         if let Some(n) = add {
-            let Some(from) = rfd::FileDialog::new().set_title(format!("Pick {n}")).add_filter("DLL", &["dll"]).set_file_name(&n).pick_file() else { return };
+            let Some(from) = dialog::file().set_title(format!("Pick {n}")).add_filter("DLL", &["dll"]).set_file_name(&n).pick_file() else { return };
             match c::add_dll(&self.root(), kind, &n, &from) {
                 Ok(()) => set_status(&self.shared, ctx, format!("✓  Added {n}"), Tone::Good),
                 Err(e) => {
-                    rfd::MessageDialog::new().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(&e).set_buttons(rfd::MessageButtons::Ok).show();
+                    dialog::message().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(&e).set_buttons(rfd::MessageButtons::Ok).show();
                 }
             }
             self.refresh_info();
@@ -1551,7 +1553,7 @@ impl App {
                         ui.label(RichText::new("New runners are installed here, each in its own folder. Runners you already have stay where they are: Move to Runners folder, on the Runners page, brings them here.").size(13.0).color(DIM));
                         ui.horizontal(|ui| {
                             if ui.add_enabled(!busy, egui::Button::new("Choose...")).clicked() {
-                                if let Some(d) = rfd::FileDialog::new().set_title("Where should Hotwire install runners?").pick_folder() {
+                                if let Some(d) = dialog::file().set_title("Where should Hotwire install runners?").pick_folder() {
                                     self.settings.runners_dir = Some(d.clone());
                                     c::set_runners_dir(Some(d));
                                     self.settings.save();
@@ -1998,7 +2000,7 @@ impl App {
             _ => None,
         };
         if let Some(w) = warn {
-            let r = rfd::MessageDialog::new()
+            let r = dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("{w}\n\nUse {} anyway?", l.name()))
@@ -2011,7 +2013,7 @@ impl App {
         let dir = match dir {
             Some(d) => d,
             None => {
-                let Some(mut d) = rfd::FileDialog::new()
+                let Some(mut d) = dialog::file()
                     .set_title(format!("Choose your {0} folder, or an empty folder to install {0} into (outside the game folder)", l.name()))
                     .pick_folder()
                 else {
@@ -2024,7 +2026,7 @@ impl App {
             }
         };
         if c::is_gone(l) && !c::is_folder(l, &dir) {
-            rfd::MessageDialog::new()
+            dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("{}\n\nThat folder has no {}, and Hotwire can't download it. Pick another runner, or a folder that already has {}.", c::gone_text(l), l.name(), l.name()))
@@ -2130,7 +2132,7 @@ impl App {
     }
 
     fn confirm_move(&self, name: &str, from: &std::path::Path, to: &std::path::Path) -> bool {
-        rfd::MessageDialog::new()
+        dialog::message()
             .set_title("Hotwire")
             .set_description(format!("Move {name} to the Runners folder?\n\nFrom: {}\nTo: {}\n\nEverything in it moves along: settings, saves, shader cache and mods.", from.display(), to.display()))
             .set_buttons(rfd::MessageButtons::YesNo)
@@ -2144,7 +2146,7 @@ impl App {
         let dir = match dir {
             Some(d) => d,
             None => {
-                let Some(mut d) = rfd::FileDialog::new()
+                let Some(mut d) = dialog::file()
                     .set_title(format!("Choose your {0} folder, or an empty folder to install {0} into (outside the game folder)", l.name()))
                     .pick_folder()
                 else {
@@ -2157,7 +2159,7 @@ impl App {
             }
         };
         if c::is_gone(l) && !c::is_folder(l, &dir) {
-            rfd::MessageDialog::new()
+            dialog::message()
                 .set_title("Hotwire")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!("{}\n\nThat folder has no {}, and Hotwire can't download it.", c::gone_text(l), l.name()))
@@ -2208,7 +2210,7 @@ impl App {
     fn hide_runner(&mut self, ctx: &egui::Context, l: c::Layer, remove: bool) {
         if remove {
             let root = self.settings.root_of(l);
-            let r = rfd::MessageDialog::new()
+            let r = dialog::message()
                 .set_title("Hotwire")
                 .set_description(format!(
                     "Remove {} from your runners?\n\nNo files are deleted: it stays in\n{}\n\nIt goes to the Not installed list. Use or Add back puts it back.",
@@ -2633,7 +2635,7 @@ impl App {
             Act::ChooseExe(key) => self.choose_other_exe(&key),
             Act::Folder(key) => {
                 let Some(i) = self.others.get(&key).cloned() else { return shown };
-                let r = rfd::MessageDialog::new()
+                let r = dialog::message()
                     .set_title(&i.name)
                     .set_description(format!(
                         "{} {} is in\n{}",
@@ -2676,7 +2678,7 @@ impl App {
 
     fn choose_other_exe(&mut self, key: &str) {
         let Some(i) = self.others.get_mut(key) else { return };
-        let Some(p) = rfd::FileDialog::new().set_title(format!("Which exe starts {}?", i.name)).set_directory(&i.dir).add_filter("Programs", &["exe", "cmd", "bat"]).pick_file() else {
+        let Some(p) = dialog::file().set_title(format!("Which exe starts {}?", i.name)).set_directory(&i.dir).add_filter("Programs", &["exe", "cmd", "bat"]).pick_file() else {
             return;
         };
         match p.strip_prefix(&i.dir) {
@@ -2685,14 +2687,14 @@ impl App {
                 ot::save(&self.others);
             }
             Err(_) => {
-                rfd::MessageDialog::new().set_title("Hotwire").set_description(format!("Pick an exe inside {}.", i.dir.display())).show();
+                dialog::message().set_title("Hotwire").set_description(format!("Pick an exe inside {}.", i.dir.display())).show();
             }
         }
     }
 
     fn remove_other(&mut self, ctx: &egui::Context, key: &str) {
         let Some(i) = self.others.get(key).cloned() else { return };
-        let r = rfd::MessageDialog::new()
+        let r = dialog::message()
             .set_title("Hotwire")
             .set_description(format!(
                 "Remove {} from your runners?\n\nNo files are deleted: it stays in\n{}\n\nIt goes back to the Not installed list, and installing it again uses the same folder.",
@@ -2840,7 +2842,7 @@ impl App {
                 }
             });
             if let Some((other, dir)) = copy_from {
-                let r = rfd::MessageDialog::new()
+                let r = dialog::message()
                     .set_title("Hotwire: your saves")
                     .set_description(format!(
                         "Copy {}'s saves into {}?\n\nSave files they replace are backed up first, and {}'s F10 settings are kept.",
@@ -2919,13 +2921,13 @@ impl App {
     }
 
     fn add_mods(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
-        let Some(files) = rfd::FileDialog::new().set_title("Choose the mod (.dll or .asi)").add_filter("Mods", &["dll", "asi"]).pick_files() else { return };
+        let Some(files) = dialog::file().set_title("Choose the mod (.dll or .asi)").add_filter("Mods", &["dll", "asi"]).pick_files() else { return };
         let mut added = 0;
         for f in files {
             let Some(name) = f.file_name() else { continue };
             let to = dir.join(name);
             if to.exists() {
-                let r = rfd::MessageDialog::new()
+                let r = dialog::message()
                     .set_title("Hotwire")
                     .set_description(format!("{} is already in the mods folder. Replace it?", name.to_string_lossy()))
                     .set_buttons(rfd::MessageButtons::YesNo)
@@ -3129,7 +3131,7 @@ enum Which {
 }
 
 fn move_failed(e: &str) {
-    rfd::MessageDialog::new().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(e).show();
+    dialog::message().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(e).show();
 }
 
 /// Hover text on a greyed-out Install, for a runner whose GitHub page is gone.
@@ -3630,7 +3632,7 @@ impl eframe::App for App {
             self.refresh_info();
         }
         if let Some((text, log)) = popup {
-            let mut d = rfd::MessageDialog::new().set_title("Hotwire").set_level(rfd::MessageLevel::Warning);
+            let mut d = dialog::message().set_title("Hotwire").set_level(rfd::MessageLevel::Warning);
             if log.is_some() {
                 d = d.set_description(format!("{text}\n\nOpen the log?")).set_buttons(rfd::MessageButtons::YesNo);
             } else {

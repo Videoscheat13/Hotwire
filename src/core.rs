@@ -560,11 +560,18 @@ pub struct Settings {
     pub runners_dir: Option<PathBuf>,
     /// Runners other than LARP whose test builds the player wants (by key).
     pub test_builds: BTreeSet<String>,
+    /// Copy the saves before each start and each update.
+    pub save_copies: bool,
 }
 
 impl Settings {
     fn file() -> PathBuf {
         app_dir().join("settings.ini")
+    }
+
+    /// Just the save copies choice, for worker threads.
+    pub fn load_save_copies() -> bool {
+        read_ini(&Self::file()).get("saveCopies").is_none_or(|v| v != "0")
     }
 
     pub fn load() -> Self {
@@ -594,6 +601,7 @@ impl Settings {
             hidden: get("hidden").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
             runners_dir,
             test_builds,
+            save_copies: get("saveCopies").map(|v| v != "0").unwrap_or(true),
         }
     }
 
@@ -640,6 +648,9 @@ impl Settings {
         }
         if !self.test_builds.is_empty() {
             m.insert("testBuilds".into(), self.test_builds.iter().cloned().collect::<Vec<_>>().join(","));
+        }
+        if !self.save_copies {
+            m.insert("saveCopies".into(), "0".into());
         }
         let _ = fs::create_dir_all(app_dir());
         let _ = write_ini(&Self::file(), &m);
@@ -1846,6 +1857,139 @@ pub fn import_saves(from: &Path, to: &Path) -> Res<usize> {
     Ok(copied)
 }
 
+// Copies of a runner's saves, made before each start and each update, to go back to.
+
+const KEEP_COPIES: usize = 10;
+
+pub fn save_copy_dir(l: Layer) -> PathBuf {
+    app_dir().join("save-copies").join(l.key())
+}
+
+#[derive(serde::Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SaveCopy {
+    /// Seconds since 1970.
+    pub when: u64,
+    /// "before playing", "before updating to v1.2"...
+    pub why: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// Path, size and time of every file, to see whether anything changed since.
+    list: Vec<String>,
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+/// A runner's save copies, newest first. A copy without its copy.json was never finished.
+pub fn save_copies(l: Layer) -> Vec<SaveCopy> {
+    let Ok(rd) = fs::read_dir(save_copy_dir(l)) else { return Vec::new() };
+    let mut v: Vec<SaveCopy> = rd
+        .flatten()
+        .filter_map(|e| {
+            let mut c: SaveCopy = serde_json::from_str(&fs::read_to_string(e.path().join("copy.json")).ok()?).ok()?;
+            c.dir = e.path();
+            Some(c)
+        })
+        .collect();
+    v.sort_by(|a, b| b.dir.cmp(&a.dir));
+    v
+}
+
+/// Copies the runner's saves (and the game's own settings). Ok(false): there are none, or
+/// nothing changed since the newest copy.
+pub fn copy_saves(l: Layer, root: &Path, why: &str) -> Res<bool> {
+    let done = copy_saves_only(l, root, why)?;
+    prune_save_copies(l);
+    Ok(done)
+}
+
+fn prune_save_copies(l: Layer) {
+    for c in save_copies(l).into_iter().skip(KEEP_COPIES) {
+        let _ = fs::remove_dir_all(&c.dir);
+    }
+}
+
+fn copy_saves_only(l: Layer, root: &Path, why: &str) -> Res<bool> {
+    let data = root.join("data");
+    let mut files = Vec::new();
+    for t in title_dirs(root) {
+        for sub in ["saves", "storage"] {
+            walk_files(&t.join(sub), &mut files);
+        }
+    }
+    if files.is_empty() {
+        return Ok(false);
+    }
+    files.sort();
+    let mut c = SaveCopy { why: why.into(), files: files.len(), when: secs(SystemTime::now()), ..Default::default() };
+    for f in &files {
+        let m = fs::metadata(f).map_err(err)?;
+        c.bytes += m.len();
+        let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
+        c.list.push(format!("{}|{}|{t}", f.strip_prefix(&data).unwrap_or(f).display(), m.len()));
+    }
+    if save_copies(l).first().is_some_and(|n| n.list == c.list) {
+        return Ok(false);
+    }
+    // Milliseconds, so two copies within a second get a folder each.
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dir = save_copy_dir(l).join(format!("{ms:015}"));
+    let copied = (|| -> Res<()> {
+        for f in &files {
+            let to = dir.join("data").join(f.strip_prefix(&data).map_err(|e| e.to_string())?);
+            fs::create_dir_all(to.parent().ok_or("bad save folder")?).map_err(err)?;
+            fs::copy(f, &to).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        fs::write(dir.join("copy.json"), serde_json::to_string(&c).map_err(|e| e.to_string())?).map_err(err)
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    copied.map(|_| true)
+}
+
+/// Puts a copy back in place of the saves in `root`, which are copied first. If anything
+/// fails, the saves that were there are put back.
+pub fn restore_save_copy(l: Layer, root: &Path, copy: &SaveCopy) -> Res<()> {
+    copy_saves_only(l, root, "before going back to an older copy")?;
+    let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let r = (|| -> Res<()> {
+        for t in title_dirs(&copy.dir) {
+            let id = t.file_name().ok_or("bad save folder")?;
+            for sub in ["saves", "storage"] {
+                let from = t.join(sub);
+                if !from.is_dir() {
+                    continue;
+                }
+                let to = root.join("data").join(id).join(sub);
+                let aside = to.with_file_name(format!("{sub}.hotwire-old"));
+                if to.exists() {
+                    if aside.exists() {
+                        fs::remove_dir_all(&aside).map_err(err)?;
+                    }
+                    fs::rename(&to, &aside).map_err(|e| format!("{}: {e}", to.display()))?;
+                    moved.push((to.clone(), Some(aside)));
+                } else {
+                    moved.push((to.clone(), None));
+                }
+                Copier { root: &to, backup: None, backed_up: 0 }.tree(&from, Path::new(""), true)?;
+            }
+        }
+        Ok(())
+    })();
+    for (to, aside) in moved {
+        if r.is_err() {
+            let _ = fs::remove_dir_all(&to);
+            if let Some(a) = aside {
+                let _ = fs::rename(a, &to);
+            }
+        } else if let Some(a) = aside {
+            let _ = fs::remove_dir_all(a);
+        }
+    }
+    prune_save_copies(l);
+    r
+}
+
 pub fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -2552,6 +2696,52 @@ mod tests {
         assert_eq!(backed.len(), 1);
         assert_eq!(fs::read_to_string(&backed[0]).unwrap(), "fresh start");
         assert!(import_saves(&new, &new).is_err());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn save_copies_and_going_back() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let t = std::env::temp_dir().join(format!("hotwire-copies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        // SAFETY: tests that touch LOCALAPPDATA hold ENV_LOCK.
+        unsafe { std::env::set_var("LOCALAPPDATA", t.join("lad")) };
+        let root = t.join("VODKA");
+        let l = Layer::Vodka;
+        let w = |p: &str, s: &str| {
+            let p = root.join("data/7952987A").join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, s).unwrap();
+        };
+        let r = |p: &str| fs::read_to_string(root.join("data/7952987A").join(p)).ok();
+        assert!(!copy_saves(l, &root, "x").unwrap());
+        w("saves/slot1", "one");
+        w("storage/s.xml", "set");
+        w("settings.ini", "F10");
+        assert!(copy_saves(l, &root, "before playing").unwrap());
+        // Nothing changed: no second copy.
+        assert!(!copy_saves(l, &root, "before playing").unwrap());
+        w("saves/slot1", "later");
+        w("saves/slot2", "new");
+        w("settings.ini", "F10 later");
+        let first = save_copies(l).remove(0);
+        assert_eq!((first.files, first.bytes), (2, 6));
+        restore_save_copy(l, &root, &first).unwrap();
+        assert_eq!(r("saves/slot1").as_deref(), Some("one"));
+        assert_eq!(r("saves/slot2"), None);
+        assert_eq!(r("settings.ini").as_deref(), Some("F10 later"));
+        assert!(!root.join("data/7952987A/saves.hotwire-old").exists());
+        // What was there before going back can be put back too.
+        let all = save_copies(l);
+        assert_eq!(all.len(), 2);
+        restore_save_copy(l, &root, &all[0]).unwrap();
+        assert_eq!(r("saves/slot2").as_deref(), Some("new"));
+        for n in 0..KEEP_COPIES + 3 {
+            w("saves/slot1", &"x".repeat(n + 10));
+            assert!(copy_saves(l, &root, "before playing").unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(save_copies(l).len(), KEEP_COPIES);
         let _ = fs::remove_dir_all(&t);
     }
 

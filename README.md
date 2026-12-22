@@ -56,12 +56,15 @@ In Steam: **Games → Add a Non-Steam Game**, pick Hotwire.exe, and paste the op
 - **Backs up first**: the files an update replaces are saved, and **Restore previous version** puts them back.
 - **Updates your Other runners too**: with the same setting, the Other runners you've installed are updated to their newest release (SHA-256 checked, your own files and chosen exe kept). One that is open is left until it's closed.
 - **Updates itself**: Hotwire checks for a newer Hotwire too, and can install it by itself.
+- **Versions of your Other runners**: **Versions** on a runner's card lists its GitHub releases. Install any of them and Hotwire stays on it, or follow the newest stable version or the newest test build.
 - **Reads its runner list from this repository**: [`runners.json`](runners.json) can give Hotwire's own runners a new name, repository, description or graphics cards (`gpus`), retire one (`"retired": true` takes it off the lists to install; a copy you have keeps working), add runners to the Other runners list (`add`: `name`, `repo`, `gpus`) or take repositories off it (`remove`). Hotwire fetches it on startup and keeps the last copy, so a change here reaches everyone without a new Hotwire. How a runner is installed and started stays in Hotwire itself, so a new runner of that kind still needs a new version.
 - **Starts the game** as Xbox Series X or S, with the frame rate and intro video setting you pick.
 - **Shows what's there**: game folder, version, DLSS/FSR files (or VODKA's runtimes) and GPU driver. Click that row to see each file and add a missing one.
 - **Release notes**: what changed in the last releases of your runner.
 - **Port status**: how far each runner has got, from the player test reports on [Portwatch VI](https://portwatch-vi.xyz/): score, how far it gets, FPS and testers, with a link to each report.
 - **Saves**: your runner's saves, and the saves of your other runners, ready to copy over. Save files that get replaced are backed up first.
+- **Save copies**: Hotwire copies your runner's saves before each start and update (when something has changed) and keeps the 10 newest. **Go back to this** on the Saves page puts one back; the saves you had are copied first. For the runners Hotwire starts itself, not Other runners.
+- **Play time**: Runners shows how long each runner has been open and when you last started it. It is only kept on your PC.
 - **Mods**: the `.dll` and `.asi` mods in your runner's `mods` folder. Add one, or turn one off without deleting it.
 - **Tools** (in Settings → Tools):
   - **NVIDIA shader heap fix**: run once, and again after a driver update.

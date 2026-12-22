@@ -7,6 +7,7 @@ mod core;
 mod dialog;
 mod icon;
 mod others;
+mod played;
 mod portwatch;
 mod runtimes;
 
@@ -28,6 +29,7 @@ const BORDER: Color32 = Color32::from_rgb(44, 46, 54);
 const FG: Color32 = Color32::from_rgb(236, 237, 241);
 /// Shown when hovering Install on a runner that isn't one of Hotwire's own.
 const NOT_CHECKED: &str = "Hotwire knows its own five runners: how to install, update and start them. This one is from someone else. Hotwire only makes sure the download is the exact file on GitHub (its SHA-256) and starts its exe; it hasn't looked at what the runner does. Install only what you trust.";
+const PLAYED_HOVER: &str = "Counted while the program Hotwire started is open. If that is a launcher which closes when the game starts, the time is too short.";
 const DIM: Color32 = Color32::from_rgb(148, 150, 162);
 const ACCENT: Color32 = Color32::from_rgb(240, 72, 150);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 102, 170);
@@ -176,6 +178,8 @@ struct Shared {
     game_ended: bool,
     /// Other runners: what each repository offers (by Portwatch key), once looked up.
     offers: std::collections::BTreeMap<String, Result<Option<ot::Offer>, String>>,
+    /// The releases in the Versions window: (runner's key, its releases), once loaded.
+    versions: Option<(String, Result<Vec<ot::Version>, String>)>,
     /// Other runners installed by a worker thread, for the App to keep.
     other_done: Vec<(String, ot::Installed)>,
     /// For the welcome page: the runner folders already on this PC (None while searching).
@@ -339,6 +343,8 @@ struct Info {
     runtimes: usize,
     backup: Option<(String, String)>,
     saves: c::SaveSummary,
+    /// Copies of the saves, newest first.
+    copies: Vec<c::SaveCopy>,
 }
 
 /// The chosen layer's name: "LARP" or "VODKA".
@@ -358,6 +364,10 @@ struct App {
     console_once: Option<String>,
     /// The DLL list window is open.
     show_dlls: bool,
+    /// The Versions window is open, for this Other runner (by key).
+    show_versions: Option<String>,
+    /// What the last thing done on the Saves page led to, shown there.
+    saves_note: Option<(String, Tone)>,
     info: Info,
     info_at: Option<Instant>,
     started: bool,
@@ -402,6 +412,8 @@ impl App {
             exit_on_close: false,
             console_once: None,
             show_dlls: std::env::args().any(|a| a == "--dlls"),
+            show_versions: None,
+            saves_note: None,
             info: Info::default(),
             info_at: None,
             started: false,
@@ -434,15 +446,15 @@ impl App {
         });
         let ctx = ctx.clone();
         let sh = self.shared.clone();
-        let installed: Vec<(String, String)> = self.others.iter().map(|(k, i)| (k.clone(), i.repo.clone())).collect();
+        let installed = self.others.clone();
         thread::spawn(move || {
             // Hotwire's runner list first: it can move a runner to another repository.
             if catalog::refresh() == Ok(true) {
                 ctx.request_repaint();
             }
             let nvidia = sh.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
-            for (key, repo) in installed {
-                let r = ot::look_up(&repo, nvidia);
+            for (key, i) in installed {
+                let r = ot::look_up(&i.repo, nvidia, Some(&i));
                 sh.lock().unwrap().offers.insert(key, r);
             }
             for l in c::LAYERS {
@@ -471,6 +483,7 @@ impl App {
             runtimes: rt::present_count(&root),
             backup: c::backup_info().map(|b| (b.tag, b.replaced_by)),
             saves: c::saves_summary(&root),
+            copies: c::save_copies(c::layer()),
         };
         self.info_at = Some(Instant::now());
     }
@@ -669,6 +682,10 @@ impl App {
                 None => return,
             },
         };
+        if self.settings.save_copies && l.hotwire_starts() {
+            // If it fails the game still starts: the Saves page shows when the last copy was made.
+            let _ = c::copy_saves(l, &root, "before playing");
+        }
         let series_s = self.console_once.take().unwrap_or_else(|| self.settings.console.clone()) == "series-s";
         if l == c::Layer::Vodka {
             self.play_vodka(ctx, root, game, series_s);
@@ -868,14 +885,21 @@ impl App {
         }
     }
 
+    /// Shows how something with the saves went, on the Saves page and on Home.
+    fn saves_done(&mut self, ctx: &egui::Context, text: impl Into<String>, tone: Tone) {
+        let text = text.into();
+        self.saves_note = Some((text.clone(), tone));
+        set_status(&self.shared, ctx, text, tone);
+    }
+
     fn import_saves_from(&mut self, ctx: &egui::Context, from: &std::path::Path) {
         if self.shared.lock().unwrap().running {
-            set_status(&self.shared, ctx, format!("Close {} before copying saves.", ln()), Tone::Warn);
+            self.saves_done(ctx, format!("Close {} before copying saves.", ln()), Tone::Warn);
             return;
         }
         match c::import_saves(from, &self.root()) {
-            Ok(n) => set_status(&self.shared, ctx, format!("✓  Copied your saves ({n} files) from {}", from.display()), Tone::Good),
-            Err(e) => set_status(&self.shared, ctx, format!("Couldn't copy the saves: {e}"), Tone::Bad),
+            Ok(n) => self.saves_done(ctx, format!("✓  Copied your saves ({n} files) from {}", from.display()), Tone::Good),
+            Err(e) => self.saves_done(ctx, format!("Couldn't copy the saves: {e}"), Tone::Bad),
         }
         self.refresh_info();
     }
@@ -1776,6 +1800,7 @@ impl App {
 
     // ---------- navigation
     fn go(&mut self, page: Page, ctx: &egui::Context) {
+        self.saves_note = None;
         self.page = page;
         self.refresh_info();
         match page {
@@ -2311,11 +2336,15 @@ impl App {
                 "Not installed".to_string()
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(state).size(13.0).color(if have { GOOD } else { DIM }));
-                if have && !root.starts_with(c::runners_dir()) && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", c::runners_dir().join(l.folder()).display())).clicked() {
+                let mv_button = have && !root.starts_with(c::runners_dir());
+                path_line(ui, state, if have { GOOD } else { DIM }, mv_button);
+                if mv_button && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", c::runners_dir().join(l.folder()).display())).clicked() {
                     *mv = Some(l);
                 }
             });
+            if let Some(t) = Some(l).filter(|_| have).and_then(|l| played::line(&played::own_key(l))) {
+                ui.label(RichText::new(t).size(13.0).color(DIM)).on_hover_text(PLAYED_HOVER);
+            }
             if let Some(Ok(r)) = port {
                 if let Some((i, b)) = r.ranked.iter().enumerate().find(|(_, b)| b.key == l.portwatch_key()) {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", i + 1, b.score, b.reached, b.testers)).size(13.0).color(DIM));
@@ -2366,23 +2395,31 @@ impl App {
 
     /// Updates every installed Other runner that has a newer release, one at a time, on a
     /// worker thread. Skips one whose exe is open.
-    fn update_others(&mut self, ctx: &egui::Context) {
+    /// `only`: just this one (by key), because the player asked.
+    fn update_others(&mut self, ctx: &egui::Context, only: Option<&str>) {
         self.take_other_done();
-        let list: Vec<(String, ot::Installed)> = self.others.iter().map(|(k, i)| (k.clone(), i.clone())).collect();
+        let list: Vec<(String, ot::Installed)> = self.others.iter().filter(|(k, _)| only.is_none_or(|o| o == *k)).map(|(k, i)| (k.clone(), i.clone())).collect();
         if list.is_empty() {
             return;
         }
         let nvidia = self.shared.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
+        let asked = only.is_some();
         let (sh, ctx2) = (self.shared.clone(), ctx.clone());
         self.shared.lock().unwrap().busy = true;
         thread::spawn(move || {
             let mut updated = Vec::new();
             for (key, i) in list {
-                let r = ot::look_up(&i.repo, nvidia);
+                let r = ot::look_up(&i.repo, nvidia, Some(&i));
                 sh.lock().unwrap().offers.insert(key.clone(), r.clone());
+                if let (true, Err(e)) = (asked, &r) {
+                    set_status(&sh, &ctx2, format!("{}: {e}", i.name), Tone::Warn);
+                }
                 let Ok(Some(o @ ot::Offer::Install { .. })) = r else { continue };
                 let ot::Offer::Install { tag, .. } = &o else { continue };
                 if *tag == i.tag {
+                    if asked {
+                        set_status(&sh, &ctx2, format!("{} {tag} stays: there is nothing newer to install.", i.name), Tone::Dim);
+                    }
                     continue;
                 }
                 if ot::in_use(&i) {
@@ -2390,7 +2427,7 @@ impl App {
                     continue;
                 }
                 let b = pw::Listed { key, name: i.name.clone(), repo: i.repo.clone(), gpus: String::new(), on_portwatch: false, on_radar: false };
-                if install_other(&sh, &ctx2, &b, &o) {
+                if install_other(&sh, &ctx2, &b, &o, Some(&i)) {
                     updated.push(format!("{} {tag}", i.name));
                 }
             }
@@ -2409,11 +2446,11 @@ impl App {
         let (sh, ctx2) = (self.shared.clone(), ctx.clone());
         self.shared.lock().unwrap().busy = true;
         thread::spawn(move || {
-            let r = ot::look_up(&b.repo, nvidia);
+            let r = ot::look_up(&b.repo, nvidia, None);
             sh.lock().unwrap().offers.insert(b.key.clone(), r.clone());
             match r {
                 Ok(Some(o @ ot::Offer::Install { .. })) => {
-                    install_other(&sh, &ctx2, &b, &o);
+                    install_other(&sh, &ctx2, &b, &o, None);
                 }
                 Ok(Some(ot::Offer::Page { why, .. })) => set_status(&sh, &ctx2, format!("{}: {why} Use its download page.", b.name), Tone::Warn),
                 Ok(None) => set_status(&sh, &ctx2, format!("{} has no releases to download.", b.name), Tone::Warn),
@@ -2514,6 +2551,7 @@ impl App {
             Remove(String),
             Page(String),
             Move(String),
+            Versions(String),
         }
         let mut act: Option<Act> = None;
         let mut shown = 0;
@@ -2532,6 +2570,13 @@ impl App {
                     }
                     if inst.is_none() && self.is_new(&b.key) {
                         badge(ui, "New", Badge::Ok).on_hover_text("New on Portwatch VI or PortRadar since you last looked");
+                    }
+                    if let Some(i) = &inst {
+                        if i.want.pin.is_some() {
+                            badge(ui, "No updates", Badge::Wait).on_hover_text(format!("It stays on {}. Versions changes that.", i.tag));
+                        } else if i.want.test {
+                            badge(ui, "Test builds", Badge::Wait).on_hover_text("It gets the newest test build. Versions changes that.");
+                        }
                     }
                     if matches!(offer, Some(Err(_))) && inst.is_none() {
                         badge(ui, "Not available", Badge::Warn);
@@ -2557,6 +2602,9 @@ impl App {
                                 }
                                 if ui.add_enabled(!busy, egui::Button::new("Remove")).on_hover_text("Takes it off your runners. Its files stay where they are.").clicked() {
                                     act = Some(Act::Remove(b.key.clone()));
+                                }
+                                if ui.button("Versions").on_hover_text("Install another version, get test builds, or stay on the version you have").clicked() {
+                                    act = Some(Act::Versions(b.key.clone()));
                                 }
                                 if ui.button("⋯").on_hover_text("Open its folder, or choose which exe Play starts").clicked() {
                                     act = Some(Act::Folder(b.key.clone()));
@@ -2593,13 +2641,17 @@ impl App {
                 };
                 if let Some((t, col)) = line {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t).size(13.0).color(col));
+                        let mv_button = inst.as_ref().is_some_and(|i| !i.dir.starts_with(c::runners_dir()));
+                        path_line(ui, t, col, mv_button);
                         if let Some(i) = &inst {
-                            if !i.dir.starts_with(c::runners_dir()) && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", ot::folder_for(&i.name).display())).clicked() {
+                            if mv_button && ui.add_enabled(!busy, egui::Button::new(RichText::new("Move to Runners folder").size(12.5)).small()).on_hover_text(format!("Moves it to {}", ot::folder_for(&i.name).display())).clicked() {
                                 act = Some(Act::Move(b.key.clone()));
                             }
                         }
                     });
+                }
+                if let Some(t) = inst.as_ref().and_then(|_| played::line(&b.key)) {
+                    ui.label(RichText::new(t).size(13.0).color(DIM)).on_hover_text(PLAYED_HOVER);
                 }
                 if let Some((n, r)) = ranked.iter().enumerate().find(|(_, r)| r.key == b.key) {
                     ui.label(RichText::new(format!("Portwatch VI: #{}  ·  {:.1} / 100  ·  {}  ·  {} testers", n + 1, r.score, r.reached, r.testers)).size(13.0).color(DIM));
@@ -2616,10 +2668,11 @@ impl App {
             Act::Page(url) => c::open_url(&url),
             Act::LookUp(b) => self.start_other_install(&ctx, b),
             Act::Install(b, o) => {
+                let i = self.others.get(&b.key).cloned();
                 let (sh, ctx2) = (self.shared.clone(), ctx.clone());
                 self.shared.lock().unwrap().busy = true;
                 thread::spawn(move || {
-                    install_other(&sh, &ctx2, &b, &o);
+                    install_other(&sh, &ctx2, &b, &o, i.as_ref());
                     sh.lock().unwrap().busy = false;
                     ctx2.request_repaint();
                 });
@@ -2627,7 +2680,7 @@ impl App {
             Act::Play(key) => {
                 if let Some(i) = self.others.get(&key) {
                     match ot::start(i) {
-                        Ok(()) => set_status(&self.shared, &ctx, format!("Started {}.", i.name), Tone::Good),
+                        Ok(child) => started_other(&self.shared, &ctx, key, i.name.clone(), child),
                         Err(e) => set_status(&self.shared, &ctx, e, Tone::Bad),
                     }
                 }
@@ -2652,6 +2705,7 @@ impl App {
                 }
             }
             Act::Remove(key) => self.remove_other(&ctx, &key),
+            Act::Versions(key) => self.open_versions(&ctx, key),
             Act::Move(key) => {
                 let Some(i) = self.others.get(&key).cloned() else { return shown };
                 let to = ot::folder_for(&i.name);
@@ -2674,6 +2728,128 @@ impl App {
             }
         }
         shown
+    }
+
+    fn open_versions(&mut self, ctx: &egui::Context, key: String) {
+        let Some(i) = self.others.get(&key) else { return };
+        let nvidia = self.shared.lock().unwrap().gpu.as_ref().is_none_or(|g| g.nvidia || !g.amd);
+        let (sh, ctx, repo, k) = (self.shared.clone(), ctx.clone(), i.repo.clone(), key.clone());
+        self.shared.lock().unwrap().versions = None;
+        self.show_versions = Some(key);
+        thread::spawn(move || {
+            let r = ot::versions(&repo, nvidia);
+            sh.lock().unwrap().versions = Some((k, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// An Other runner's releases, each with Install, and which ones it follows.
+    fn versions_window(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.show_versions.clone() else { return };
+        let Some(i) = self.others.get(&key).cloned() else {
+            self.show_versions = None;
+            return;
+        };
+        let busy = self.busy();
+        let list = self.shared.lock().unwrap().versions.clone().filter(|(k, _)| *k == key).map(|(_, r)| r);
+        let mut want = i.want.clone();
+        let mut install: Option<ot::Offer> = None;
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::unique("versions")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new(format!("{} versions", i.name)).font(semi(19.0)));
+            ui.label(RichText::new(format!("You have {}.", i.tag)).color(DIM));
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                if ui.radio(i.want.pin.is_none() && !i.want.test, "Newest stable version").clicked() {
+                    want = ot::Want::default();
+                }
+                if ui.radio(i.want.pin.is_none() && i.want.test, "Newest test build").on_hover_text("Also pre-releases: the newest build there is. Test builds may have problems.").clicked() {
+                    want = ot::Want { test: true, pin: None };
+                }
+                if ui.radio(i.want.pin.is_some(), format!("Stay on {}", i.tag)).on_hover_text("No updates until you pick one of the others").clicked() {
+                    want.pin = Some(i.tag.clone());
+                }
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| match &list {
+                None => {
+                    ui.label(RichText::new("Loading the versions...").color(DIM));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(WARN));
+                }
+                Some(Ok(v)) if v.is_empty() => {
+                    ui.label(RichText::new("It has no releases.").color(DIM));
+                }
+                Some(Ok(v)) => {
+                    for r in v {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(32.0);
+                            ui.label(RichText::new(&r.tag).font(semi(14.5)));
+                            ui.label(RichText::new(&r.date).size(13.0).color(DIM));
+                            if r.test {
+                                badge(ui, "Test build", Badge::Wait);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(10.0);
+                                if r.tag == i.tag {
+                                    badge(ui, "✓  Installed", Badge::Ok);
+                                } else if let Some(o) = &r.offer {
+                                    if ui.add_enabled(!busy, egui::Button::new("Install")).on_hover_text(format!("Installs {} and stays on it, without updates", r.tag)).clicked() {
+                                        install = Some(o.clone());
+                                    }
+                                } else {
+                                    ui.label(RichText::new("No Windows zip or exe").size(13.0).color(DIM));
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("A version you install from this list stays until you pick newest stable or newest test build. Files that only the version you have now uses are left in the folder.").size(13.0).color(DIM));
+            ui.add_space(8.0);
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close || m.should_close() {
+            self.show_versions = None;
+        }
+        if let Some(o) = install {
+            let ot::Offer::Install { tag, .. } = &o else { return };
+            self.show_versions = None;
+            if ot::in_use(&i) {
+                set_status(&self.shared, ctx, format!("Close {} before installing {tag}.", i.name), Tone::Warn);
+                return;
+            }
+            let was = ot::Installed { want: ot::Want { test: i.want.test, pin: Some(tag.clone()) }, ..i.clone() };
+            let b = pw::Listed { key, name: i.name, repo: i.repo, gpus: String::new(), on_portwatch: false, on_radar: false };
+            let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+            self.shared.lock().unwrap().busy = true;
+            thread::spawn(move || {
+                if install_other(&sh, &ctx2, &b, &o, Some(&was)) {
+                    // So the card doesn't offer to update away from the version just picked.
+                    sh.lock().unwrap().offers.insert(b.key.clone(), Ok(Some(o)));
+                }
+                sh.lock().unwrap().busy = false;
+                ctx2.request_repaint();
+            });
+        } else if want != i.want {
+            if let Some(o) = self.others.get_mut(&key) {
+                o.want = want.clone();
+            }
+            ot::save(&self.others);
+            if want.pin.is_none() {
+                self.show_versions = None;
+                set_status(&self.shared, ctx, format!("Looking for {}'s newest {}...", i.name, if want.test { "test build" } else { "stable version" }), Tone::Dim);
+                self.update_others(ctx, Some(&key));
+            } else {
+                // No "Update to" button on its card any more.
+                self.shared.lock().unwrap().offers.remove(&key);
+            }
+        }
     }
 
     fn choose_other_exe(&mut self, key: &str) {
@@ -2779,6 +2955,10 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(820.0);
             page_title(ui, "Saves", &format!("{}'s saves, and the saves of your other runners.", ln()));
+            if let Some((text, tone)) = &self.saves_note {
+                ui.label(RichText::new(text).color(tone.color()));
+                ui.add_space(8.0);
+            }
             if !l.hotwire_starts() {
                 card(ui, &format!("{} keeps its saves itself", ln()), |ui| {
                     let d = c::own_data_dir(l);
@@ -2816,6 +2996,62 @@ impl App {
                     }
                 });
             });
+            ui.add_space(12.0);
+            let mut back: Option<c::SaveCopy> = None;
+            card(ui, "Save copies", |ui| {
+                if ui.checkbox(&mut self.settings.save_copies, "Copy the saves before each start and update").changed() {
+                    self.settings.save();
+                }
+                ui.label(RichText::new("Hotwire keeps the 10 newest copies, and makes one only when something has changed.").size(13.0).color(DIM));
+                for (n, k) in self.info.copies.iter().enumerate() {
+                    ui.push_id(n, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(c::ago(std::time::UNIX_EPOCH + Duration::from_secs(k.when))).font(semi(14.5)));
+                            ui.label(RichText::new(format!("{}  ·  {} files  ·  {}", k.why, k.files, size_text(k.bytes))).size(13.0).color(DIM));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(!busy && self.info.have, egui::Button::new("Go back to this")).clicked() {
+                                    back = Some(k.clone());
+                                }
+                            });
+                        });
+                    });
+                }
+                if self.info.copies.is_empty() {
+                    ui.label(RichText::new("No copies yet.").color(DIM));
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy && self.info.saves.newest.is_some(), egui::Button::new("Copy now")).clicked() {
+                        match c::copy_saves(l, &self.root(), "copied by you") {
+                            Ok(true) => self.saves_done(&ctx, "✓  Copied your saves.", Tone::Good),
+                            Ok(false) => self.saves_done(&ctx, "The newest copy already has these saves.", Tone::Dim),
+                            Err(e) => self.saves_done(&ctx, format!("Couldn't copy the saves: {e}"), Tone::Bad),
+                        }
+                        self.refresh_info();
+                    }
+                    if ui.add_enabled(!self.info.copies.is_empty(), egui::Button::new("Open copies folder")).clicked() {
+                        c::open_path(&c::save_copy_dir(l));
+                    }
+                });
+            });
+            if let Some(k) = back {
+                let r = dialog::message()
+                    .set_title("Hotwire: your saves")
+                    .set_description(format!(
+                        "Go back to {}'s saves from {}?\n\nThey replace the saves you have now, which are copied first, so you can come back to them. {}'s F10 settings are kept.",
+                        ln(),
+                        c::ago(std::time::UNIX_EPOCH + Duration::from_secs(k.when)),
+                        ln()
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if r == rfd::MessageDialogResult::Yes {
+                    match c::restore_save_copy(l, &self.root(), &k) {
+                        Ok(()) => self.saves_done(&ctx, "✓  Your older saves are back.", Tone::Good),
+                        Err(e) => self.saves_done(&ctx, format!("Couldn't put the saves back: {e}"), Tone::Bad),
+                    }
+                    self.refresh_info();
+                }
+            }
             ui.add_space(12.0);
             let mut copy_from = None;
             card(ui, "Your other runners", |ui| {
@@ -3085,9 +3321,9 @@ impl App {
         if let Some(b) = get_other {
             self.start_other_install(&ctx, b);
         }
-        if let Some(i) = play_other.and_then(|k| self.others.get(&k).cloned()) {
+        if let Some((k, i)) = play_other.and_then(|k| self.others.get(&k).cloned().map(|i| (k, i))) {
             match ot::start(&i) {
-                Ok(()) => set_status(&self.shared, &ctx, format!("Started {}.", i.name), Tone::Good),
+                Ok(child) => started_other(&self.shared, &ctx, k, i.name, child),
                 Err(e) => set_status(&self.shared, &ctx, e, Tone::Bad),
             }
         }
@@ -3130,6 +3366,16 @@ enum Which {
     More,
 }
 
+/// Counts the time an Other runner is open, on a worker thread.
+fn started_other(sh: &SharedRef, ctx: &egui::Context, key: String, name: String, mut child: std::process::Child) {
+    set_status(sh, ctx, format!("Started {name}."), Tone::Good);
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        played::watch(&key, &mut child);
+        ctx.request_repaint();
+    });
+}
+
 fn move_failed(e: &str) {
     dialog::message().set_title("Hotwire").set_level(rfd::MessageLevel::Warning).set_description(e).show();
 }
@@ -3165,6 +3411,16 @@ fn card_frame(ui: &mut egui::Ui, on: bool, add: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add(ui);
         });
+}
+
+/// A line with a folder in it, cut off with … (the whole line shows on hover) so a long folder
+/// doesn't make its card wider than the others. `button`: leave room for a small one after it.
+fn path_line(ui: &mut egui::Ui, text: String, color: Color32, button: bool) {
+    let room = ui.available_width() - if button { 185.0 } else { 0.0 };
+    ui.scope(|ui| {
+        ui.set_max_width(room);
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).truncate());
+    });
 }
 
 fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
@@ -3251,7 +3507,7 @@ fn watch_game(sh: &SharedRef, ctx: &egui::Context, mut child: std::process::Chil
     let text = if c::layer().hotwire_starts() { format!("{name} is running.  F10 settings · F9 overlay · Alt+Enter fullscreen") } else { format!("{name} is open. Hotwire waits until it closes.") };
     set_status(sh, ctx, text, Tone::Fg);
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+    let code = played::watch(&played::own_key(c::layer()), &mut child).unwrap_or(-1);
     {
         let mut s = sh.lock().unwrap();
         s.running = false;
@@ -3324,9 +3580,10 @@ fn install_self(sh: &SharedRef, ctx: &egui::Context, u: c::SelfUpdate) -> SelfSt
 
 /// Downloads and unpacks an Other runner. Runs on a worker thread.
 /// Returns whether it installed.
-fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Offer) -> bool {
+/// `was`: the runner as it is installed now, which keeps its folder and what it follows.
+fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Offer, was: Option<&ot::Installed>) -> bool {
     let ot::Offer::Install { tag, asset, .. } = o else { return false };
-    let dir = ot::folder_for(&b.name);
+    let dir = was.map(|i| i.dir.clone()).unwrap_or_else(|| ot::folder_for(&b.name));
     set_status(sh, ctx, format!("Downloading {} {tag}...", b.name), Tone::Fg);
     let mut last = Instant::now() - Duration::from_secs(1);
     let name = b.name.clone();
@@ -3348,7 +3605,7 @@ fn install_other(sh: &SharedRef, ctx: &egui::Context, b: &pw::Listed, o: &ot::Of
             let exe = ot::guess_exe(&dir);
             let note = if exe.is_some() { "Press Play to start it." } else { "Choose which exe Play starts." };
             set_status(sh, ctx, format!("{} {tag} installed ({n} files). {note}", b.name), Tone::Good);
-            sh.lock().unwrap().other_done.push((b.key.clone(), ot::Installed { name: b.name.clone(), repo: b.repo.clone(), tag: tag.clone(), dir, exe }));
+            sh.lock().unwrap().other_done.push((b.key.clone(), ot::Installed { name: b.name.clone(), repo: b.repo.clone(), tag: tag.clone(), dir, exe, want: was.map(|i| i.want.clone()).unwrap_or_default() }));
             ctx.request_repaint();
             true
         }
@@ -3495,6 +3752,10 @@ fn run_update(sh: &SharedRef, ctx: &egui::Context, root: &std::path::Path, ch: &
     }
 
     set_status(sh, ctx, format!("{what}: installing (your cache, saves and settings are kept)..."), Tone::Fg);
+    if have && c::layer().hotwire_starts() && c::Settings::load_save_copies() {
+        // Updates never touch the saves, but a new version of a runner can write them differently.
+        let _ = c::copy_saves(c::layer(), root, &format!("before updating to {tag}"));
+    }
     c::install_from_zip(&zip, root, &tag, &actual, installed.as_deref())?;
     let _ = std::fs::remove_dir_all(&work);
     if c::layer() == c::Layer::Vodka {
@@ -3660,7 +3921,7 @@ impl eframe::App for App {
         if self.others_due && self.settings.auto_update && self.page != Page::Welcome && !self.busy() {
             self.others_due = false;
             self.others_at = Instant::now();
-            self.update_others(&ctx);
+            self.update_others(&ctx, None);
         }
         ctx.request_repaint_after(Duration::from_secs(30));
 
@@ -3704,6 +3965,7 @@ impl eframe::App for App {
                 .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 24, right: 28, top: 20, bottom: 24 }))
                 .show(ui, |ui| self.main_left(ui));
         }
+        self.versions_window(&ctx);
         if self.show_dlls {
             if c::layer() == c::Layer::Vodka {
                 self.runtimes_window(&ctx);

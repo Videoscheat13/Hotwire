@@ -66,6 +66,20 @@ pub struct Installed {
     pub dir: PathBuf,
     /// The exe Play starts, relative to `dir`.
     pub exe: Option<PathBuf>,
+    /// Which releases it follows.
+    #[serde(default)]
+    pub want: Want,
+}
+
+/// Which releases an installed Other runner follows.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Want {
+    /// Test builds (GitHub pre-releases) too.
+    #[serde(default)]
+    pub test: bool,
+    /// Stay on this version: the player picked it.
+    #[serde(default)]
+    pub pin: Option<String>,
 }
 
 /// Portwatch key -> installed runner.
@@ -172,15 +186,25 @@ fn sha_of(r: &Release, a: &Asset) -> Option<String> {
     c::expected_hash(&c::Found { release: r.clone(), asset: a.clone() })
 }
 
-/// What the newest release with something for Windows offers (stable releases before test ones).
-pub fn offer(releases: &[Release], nvidia: bool) -> Option<Offer> {
-    for stable_only in [true, false] {
-        for r in releases.iter().filter(|r| !stable_only || !r.prerelease) {
-            if let Some((asset, pack)) = pick_asset(r, nvidia) {
-                let sha256 = sha_of(r, &asset);
-                return Some(Offer::Install { tag: r.tag_name.clone(), asset, pack, sha256 });
-            }
-        }
+fn installable(r: &Release, nvidia: bool) -> Option<Offer> {
+    let (asset, pack) = pick_asset(r, nvidia)?;
+    let sha256 = sha_of(r, &asset);
+    Some(Offer::Install { tag: r.tag_name.clone(), asset, pack, sha256 })
+}
+
+/// What a runner offers, newest release first in `releases`. `want`: stable releases before
+/// test ones, test ones too, or one version. `have`: the installed version, which is offered
+/// again rather than an older one (a test build stays until a newer stable release comes).
+pub fn offer(releases: &[Release], nvidia: bool, want: &Want, have: Option<&str>) -> Option<Offer> {
+    let list: Vec<(&Release, Offer)> = releases.iter().filter_map(|r| installable(r, nvidia).map(|o| (r, o))).collect();
+    if let Some(pin) = &want.pin {
+        let found = list.iter().find(|(r, _)| r.tag_name == *pin).map(|(_, o)| o.clone());
+        return Some(found.unwrap_or_else(|| Offer::Page { tag: pin.clone(), why: "This version is no longer on GitHub.".into() }));
+    }
+    let pick = if want.test { 0 } else { list.iter().position(|(r, _)| !r.prerelease).unwrap_or(0) };
+    let mine = list.iter().position(|(r, _)| Some(r.tag_name.as_str()) == have);
+    if let Some((_, o)) = list.get(mine.map_or(pick, |m| m.min(pick))) {
+        return Some(o.clone());
     }
     let r = releases.first()?;
     let names: Vec<String> = r.assets.iter().map(|a| lower(&a.name)).collect();
@@ -195,9 +219,38 @@ pub fn offer(releases: &[Release], nvidia: bool) -> Option<Offer> {
 }
 
 /// Looks up what a repository offers. `Ok(None)`: it has no releases at all.
-pub fn look_up(repo: &str, nvidia: bool) -> Res<Option<Offer>> {
+/// `i`: the runner as it is installed, if it is.
+pub fn look_up(repo: &str, nvidia: bool, i: Option<&Installed>) -> Res<Option<Offer>> {
+    let want = i.map(|i| i.want.clone()).unwrap_or_default();
+    releases(repo).map(|rel| offer(&rel, nvidia, &want, i.map(|i| i.tag.as_str())))
+}
+
+/// One release in the Versions window.
+#[derive(Clone, Debug)]
+pub struct Version {
+    pub tag: String,
+    pub test: bool,
+    /// "2026-12-22", or empty.
+    pub date: String,
+    /// None: nothing in it that Hotwire can install.
+    pub offer: Option<Offer>,
+}
+
+pub fn versions(repo: &str, nvidia: bool) -> Res<Vec<Version>> {
+    Ok(releases(repo)?
+        .iter()
+        .map(|r| Version {
+            tag: r.tag_name.clone(),
+            test: r.prerelease,
+            date: r.published_at.as_deref().unwrap_or("").chars().take(10).collect(),
+            offer: installable(r, nvidia),
+        })
+        .collect())
+}
+
+fn releases(repo: &str) -> Res<Vec<Release>> {
     match c::fetch_repo_releases(repo) {
-        Ok(rel) => Ok(offer(&rel, nvidia)),
+        Ok(rel) => Ok(rel),
         Err(RepoError::Gone) => Err(format!("github.com/{repo} has been taken down or removed.")),
         Err(RepoError::Other(e)) => Err(e),
     }
@@ -309,7 +362,6 @@ fn copy_over(from: &Path, to: &Path) -> Res<usize> {
     Ok(n)
 }
 
-/// Starts the runner's exe in its own folder.
 /// The runner's exe is open (Windows won't let it be written while it runs), so it can't be updated now.
 pub fn in_use(i: &Installed) -> bool {
     let Some(rel) = &i.exe else { return false };
@@ -336,7 +388,8 @@ pub fn take_new(keys: &[String]) -> std::collections::BTreeSet<String> {
     new
 }
 
-pub fn start(i: &Installed) -> Res<()> {
+/// Starts the runner's exe in its own folder.
+pub fn start(i: &Installed) -> Res<std::process::Child> {
     let rel = i.exe.as_ref().ok_or("Choose which exe to start first.")?;
     let exe = i.dir.join(rel);
     if !exe.is_file() {
@@ -352,7 +405,6 @@ pub fn start(i: &Installed) -> Res<()> {
     };
     cmd.current_dir(exe.parent().unwrap_or(&i.dir))
         .spawn()
-        .map(|_| ())
         .map_err(|e| format!("couldn't start {}: {e}", exe.display()))
 }
 
@@ -381,18 +433,39 @@ mod tests {
     #[test]
     fn offers_stable_first_then_the_page() {
         let list = [rel("v2-test", true, &["a-win64.zip"]), rel("v1", false, &["a-win64.zip"])];
-        match offer(&list, true) {
+        match offer(&list, true, &Want::default(), None) {
             Some(Offer::Install { tag, sha256, .. }) => {
                 assert_eq!(tag, "v1");
                 assert_eq!(sha256.unwrap().len(), 64);
             }
             o => panic!("{o:?}"),
         }
-        match offer(&[rel("v3", false, &["sixmoon-setup.exe"])], true) {
+        match offer(&[rel("v3", false, &["sixmoon-setup.exe"])], true, &Want::default(), None) {
             Some(Offer::Page { why, .. }) => assert!(why.contains("installer")),
             o => panic!("{o:?}"),
         }
-        assert!(offer(&[], true).is_none());
+        assert!(offer(&[], true, &Want::default(), None).is_none());
+    }
+
+    #[test]
+    fn follows_what_the_player_wants() {
+        let list = [rel("v3-test", true, &["a.zip"]), rel("v2", false, &["a.zip"]), rel("v2-test", true, &["a.zip"]), rel("v1", false, &["a.zip"])];
+        let tag = |want: Want, have: Option<&str>| match offer(&list, true, &want, have) {
+            Some(Offer::Install { tag, .. }) => tag,
+            o => panic!("{o:?}"),
+        };
+        let test = || Want { test: true, pin: None };
+        assert_eq!(tag(test(), Some("v2")), "v3-test");
+        assert_eq!(tag(Want::default(), Some("v1")), "v2");
+        // Back on stable: a newer test build stays, an older one is updated.
+        assert_eq!(tag(Want::default(), Some("v3-test")), "v3-test");
+        assert_eq!(tag(Want::default(), Some("v2-test")), "v2");
+        // A version the player picked stays, also when there are newer ones.
+        assert_eq!(tag(Want { test: true, pin: Some("v1".into()) }, Some("v1")), "v1");
+        assert!(matches!(offer(&list, true, &Want { test: false, pin: Some("v0".into()) }, Some("v0")), Some(Offer::Page { .. })));
+        // others.json from Hotwire 1.3.0 has no "want".
+        let old: Installed = serde_json::from_str(r#"{"name":"A","repo":"x/a","tag":"v1","dir":"D:/a","exe":null}"#).unwrap();
+        assert_eq!(old.want, Want::default());
     }
 
     #[test]

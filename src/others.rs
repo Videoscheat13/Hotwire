@@ -248,7 +248,7 @@ pub fn versions(repo: &str, nvidia: bool) -> Res<Vec<Version>> {
         .collect())
 }
 
-fn releases(repo: &str) -> Res<Vec<Release>> {
+pub fn releases(repo: &str) -> Res<Vec<Release>> {
     match c::fetch_repo_releases(repo) {
         Ok(rel) => Ok(rel),
         Err(RepoError::Gone) => Err(format!("github.com/{repo} has been taken down or removed.")),

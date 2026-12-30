@@ -178,6 +178,8 @@ struct Shared {
     game_ended: bool,
     /// Other runners: what each repository offers (by Portwatch key), once looked up.
     offers: std::collections::BTreeMap<String, Result<Option<ot::Offer>, String>>,
+    /// The releases of the Other runner in use: (its key, its releases once loaded).
+    other_notes: Option<(String, Option<Result<Vec<RelNote>, String>>)>,
     /// The releases in the Versions window: (runner's key, its releases), once loaded.
     versions: Option<(String, Result<Vec<ot::Version>, String>)>,
     /// Other runners installed by a worker thread, for the App to keep.
@@ -200,13 +202,17 @@ fn rel_notes(releases: &[c::Release], ch: &c::Channel) -> Vec<RelNote> {
         .iter()
         .filter(|r| c::find_tag(releases, &r.tag_name, ch).is_some())
         .take(12)
-        .map(|r| RelNote {
-            tag: r.tag_name.clone(),
-            pre: r.is_test(),
-            date: r.published_at.as_deref().and_then(|d| d.get(..10)).unwrap_or("").to_string(),
-            lines: c::notes_lines(r.body.as_deref().unwrap_or("")),
-        })
+        .map(rel_note)
         .collect()
+}
+
+fn rel_note(r: &c::Release) -> RelNote {
+    RelNote {
+        tag: r.tag_name.clone(),
+        pre: r.is_test(),
+        date: r.published_at.as_deref().and_then(|d| d.get(..10)).unwrap_or("").to_string(),
+        lines: c::notes_lines(r.body.as_deref().unwrap_or("")),
+    }
 }
 
 /// The pages in the sidebar.
@@ -526,7 +532,7 @@ impl App {
     /// Switches between LARP and VODKA. Each keeps its own folder; the first time VODKA is
     /// picked, Hotwire offers a VODKA folder it finds or asks where to install it.
     fn switch_layer(&mut self, ctx: &egui::Context, to: c::Layer) {
-        if self.busy() || to == self.settings.layer() {
+        if self.busy() || self.using(to) {
             return;
         }
         let gpu = self.shared.lock().unwrap().gpu.clone();
@@ -551,6 +557,7 @@ impl App {
         let before = self.settings.layer.clone();
         self.settings.layer = to.key().into();
         self.settings.saved_layer = None;
+        self.settings.saved_other = None;
         c::set_layer(to);
         if self.settings.dir().is_none() {
             let found = c::find_existing_larp_folders();
@@ -580,6 +587,7 @@ impl App {
                 }
             }
         }
+        self.settings.other = None;
         self.settings.save();
         {
             let mut s = self.shared.lock().unwrap();
@@ -667,6 +675,10 @@ impl App {
         if self.busy() {
             return;
         }
+        if let Some((key, _)) = self.other() {
+            self.play_other(ctx, &key);
+            return;
+        }
         let root = self.root();
         if !c::is_larp_folder(&root) {
             self.start_update(ctx, false);
@@ -735,12 +747,24 @@ impl App {
     /// `--play <runner> [--console s|x] [--exit-on-close]`: start that runner straight away, for a
     /// desktop shortcut or a non-Steam game in Steam. The saved choice of runner stays as it is.
     fn run_cli(&mut self, ctx: &egui::Context, cli: Cli) {
+        self.settings.saved_other = Some(self.settings.other.clone());
         let Some(l) = c::LAYERS.into_iter().find(|l| l.key().eq_ignore_ascii_case(cli.play.trim())) else {
-            self.first_run();
-            let keys: Vec<&str> = c::LAYERS.iter().map(|l| l.key()).collect();
+            if let Some(key) = self.others.keys().find(|k| k.eq_ignore_ascii_case(cli.play.trim())).cloned() {
+                self.settings.other = Some(key.clone());
+                self.refresh_info();
+                self.check_self(ctx, false);
+                self.exit_on_close = cli.exit_on_close;
+                self.play_other(ctx, &key);
+                return;
+            }
+            if self.other().is_none() {
+                self.first_run();
+            }
+            let keys: Vec<&str> = c::LAYERS.iter().map(|l| l.key()).chain(self.others.keys().map(String::as_str)).collect();
             set_status(&self.shared, ctx, format!("--play {}: there is no such runner. Use one of: {}.", cli.play, keys.join(", ")), Tone::Warn);
             return;
         };
+        self.settings.other = None;
         self.settings.saved_layer = Some(self.settings.layer.clone());
         self.settings.layer = l.key().into();
         c::set_layer(l);
@@ -1288,7 +1312,233 @@ impl App {
     }
 
     // ---------- UI pieces
+    // ---------- the Other runner in use
+    /// The Other runner in use, if one is: its key and what is installed.
+    fn other(&self) -> Option<(String, ot::Installed)> {
+        let k = self.settings.other.as_ref()?;
+        self.others.get(k).map(|i| (k.clone(), i.clone()))
+    }
+
+    /// One of Hotwire's own runners is the one in use.
+    fn using(&self, l: c::Layer) -> bool {
+        l == c::layer() && self.other().is_none()
+    }
+
+    /// The name of the runner in use.
+    fn name(&self) -> String {
+        self.other().map(|(_, i)| i.name).unwrap_or_else(|| ln().into())
+    }
+
+    /// Makes an installed Other runner the one in use: Home, Release notes and Settings are about it.
+    fn use_other(&mut self, ctx: &egui::Context, key: &str) {
+        let Some(i) = self.others.get(key).cloned() else { return };
+        if self.busy() {
+            return;
+        }
+        self.settings.other = Some(key.into());
+        self.settings.saved_other = None;
+        self.settings.first = false;
+        self.settings.save();
+        self.show_dlls = false;
+        self.page = Page::Home;
+        self.refresh_info();
+        set_status(&self.shared, ctx, format!("Switched to {}.", i.name), Tone::Dim);
+    }
+
+    /// Starts an Other runner. Asks for its exe if that isn't known yet.
+    fn play_other(&mut self, ctx: &egui::Context, key: &str) {
+        if self.others.get(key).is_some_and(|i| i.exe.is_none()) {
+            self.choose_other_exe(key);
+        }
+        let Some(i) = self.others.get(key).filter(|i| i.exe.is_some()) else { return };
+        match ot::start(i) {
+            Ok(child) => started_other(&self.shared, ctx, key.into(), i.name.clone(), child),
+            Err(e) => set_status(&self.shared, ctx, e, Tone::Bad),
+        }
+    }
+
+    /// The releases of the Other runner in use, loaded once (again after Reload).
+    fn other_releases(&self, ctx: &egui::Context, key: &str, repo: &str) -> Option<Result<Vec<RelNote>, String>> {
+        let mut s = self.shared.lock().unwrap();
+        if let Some((k, r)) = &s.other_notes {
+            if k == key {
+                return r.clone();
+            }
+        }
+        s.other_notes = Some((key.into(), None));
+        drop(s);
+        let (sh, ctx, key, repo) = (self.shared.clone(), ctx.clone(), key.to_string(), repo.to_string());
+        thread::spawn(move || {
+            let r = ot::releases(&repo).map(|rel| rel.iter().take(12).map(rel_note).collect());
+            let mut s = sh.lock().unwrap();
+            // Not if the player switched to another one meanwhile.
+            if s.other_notes.as_ref().is_some_and(|(k, _)| *k == key) {
+                s.other_notes = Some((key, Some(r)));
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    /// Home while an Other runner is in use.
+    fn other_left(&mut self, ui: &mut egui::Ui, key: &str, i: &ot::Installed) {
+        let ctx = ui.ctx().clone();
+        let (status, tone, progress, busy, offer) = {
+            let s = self.shared.lock().unwrap();
+            (s.status.clone(), s.tone, s.progress, s.busy, s.offers.get(key).cloned())
+        };
+        let mut update = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} {}", i.name, i.tag)).font(semi(24.0)));
+            ui.add_space(2.0);
+            match &offer {
+                _ if i.want.pin.is_some() => {
+                    badge(ui, "No updates", Badge::Wait).on_hover_text(format!("It stays on {}. Versions, on the Runners page, changes that.", i.tag));
+                }
+                Some(Ok(Some(ot::Offer::Install { tag, .. }))) if *tag == i.tag => {
+                    badge(ui, "✓  Up to date", Badge::Ok).on_hover_text(format!("This is the newest {}", i.name));
+                }
+                Some(Ok(Some(ot::Offer::Install { tag, .. }))) => {
+                    let r = badge(ui, &format!("{tag} available  ·  Update"), Badge::New).on_hover_text(format!("{} {tag} is out: click to install it", i.name));
+                    update = r.clicked() && !busy;
+                }
+                Some(Err(e)) => {
+                    badge(ui, "Couldn't check", Badge::Warn).on_hover_text(e);
+                }
+                _ => {}
+            }
+        });
+        if update {
+            self.update_others(&ctx, Some(key));
+        }
+        if i.exe.is_none() {
+            ui.label(RichText::new(format!("Hotwire can't tell which exe starts {}: choose it below.", i.name)).color(WARN));
+        }
+        ui.label(RichText::new(status).size(16.0).color(tone.unwrap_or(Tone::Dim).color()));
+        if let Some(p) = progress {
+            progress_line(ui, p);
+        }
+        ui.add_space(14.0);
+        let notes_h = (ui.available_height() - 96.0).max(80.0);
+        let rels = self.other_releases(&ctx, key, &i.repo);
+        // The notes of the installed version, else of the newest one.
+        match rels.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| v.iter().find(|r| r.tag == i.tag).or(v.first())) {
+            Some(n) => {
+                ui.label(RichText::new(format!("What's new in {}{}", n.tag, if n.pre { "  (test build)" } else { "" })).font(semi(16.0)));
+                ui.add_space(4.0);
+                notes_scroll(ui, &n.lines, notes_h - 30.0);
+            }
+            None => {
+                let text = match &rels {
+                    None => "Loading the release notes...".to_string(),
+                    Some(Err(e)) => format!("Couldn't load the release notes: {e}"),
+                    Some(Ok(_)) => String::new(),
+                };
+                ui.allocate_ui(Vec2::new(ui.available_width(), notes_h), |ui| {
+                    ui.set_min_height(notes_h);
+                    ui.label(RichText::new(text).color(DIM));
+                });
+            }
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            if play_button(ui, if i.exe.is_some() { "▶   Play" } else { "Choose exe..." }, !busy) {
+                self.play_other(&ctx, key);
+            }
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add_space(10.0);
+                if let Some(e) = &i.exe {
+                    ui.label(RichText::new(format!("Starts {}.", e.display())).color(DIM));
+                }
+                ui.label(RichText::new(format!("The game folder and the settings are {}'s own.", i.name)).size(13.0).color(DIM));
+            });
+        });
+    }
+
+    fn other_right(&mut self, ui: &mut egui::Ui, key: &str, i: &ot::Installed) {
+        let ctx = ui.ctx().clone();
+        let busy = self.busy();
+        let gpu = self.shared.lock().unwrap().gpu.clone();
+        card(ui, "System", |ui| {
+            sys_row(ui, &i.name, &i.tag, true, true);
+            let gtext = gpu.as_ref().map(|g| if g.driver.is_empty() { g.name.clone() } else { format!("{} · {}", g.name, g.driver) }).unwrap_or_else(|| "checking...".into());
+            sys_row(ui, "GPU", &gtext, gpu.as_ref().is_some_and(|g| g.nvidia || g.amd), false);
+        });
+        ui.add_space(12.0);
+        card(ui, "Program", |ui| self.other_program(ui, &ctx, key, i, busy));
+        ui.add_space(12.0);
+        card(ui, "Play as", |ui| {
+            ui.label(RichText::new(format!("Hotwire only installs, updates and starts {}. The game folder, console, frame rate and graphics are set in {} itself.", i.name, i.name)).color(DIM));
+        });
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let b = egui::Button::new(RichText::new("↻  Check for updates").font(semi(14.5))).frame(false);
+            if ui.add_enabled(!busy, b).clicked() {
+                self.shared.lock().unwrap().other_notes = None;
+                self.update_others(&ctx, Some(key));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.checkbox(&mut self.settings.auto_update, "On startup").changed() {
+                    self.settings.save();
+                }
+            });
+        });
+    }
+
+    /// Where an Other runner is, and the exe Play starts.
+    fn other_program(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, key: &str, i: &ot::Installed, busy: bool) {
+        let p = i.exe.as_ref().map(|e| i.dir.join(e)).unwrap_or_else(|| i.dir.clone());
+        ui.label(RichText::new(p.display().to_string()).font(mono(12.5)).color(DIM));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Choose exe...")).on_hover_text("Pick which exe Play starts").clicked() {
+                self.choose_other_exe(key);
+            }
+            if ui.button("Open").on_hover_text("Opens its folder").clicked() {
+                c::open_path(&i.dir);
+            }
+            if ui.button("Versions").on_hover_text("Install another version, get test builds, or stay on the version you have").clicked() {
+                self.open_versions(ctx, key.to_string());
+            }
+        });
+    }
+
+    /// Release notes while an Other runner is in use.
+    fn other_notes_page(&mut self, ui: &mut egui::Ui, key: &str, i: &ot::Installed) {
+        let ctx = ui.ctx().clone();
+        let rels = self.other_releases(&ctx, key, &i.repo);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(820.0);
+            page_title(ui, "Release notes", &format!("What changed in {}, newest first, from its releases on GitHub.", i.name));
+            ui.horizontal(|ui| {
+                if ui.link(format!("{} releases", i.repo)).clicked() {
+                    c::open_url(&format!("https://github.com/{}/releases", i.repo));
+                }
+                if ui.add_enabled(rels.is_some(), egui::Button::new("↻  Reload")).clicked() {
+                    self.shared.lock().unwrap().other_notes = None;
+                }
+            });
+            ui.add_space(10.0);
+            match &rels {
+                None => {
+                    ui.label(RichText::new("Loading the releases...").color(DIM));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(WARN));
+                }
+                Some(Ok(v)) => rel_cards(ui, v, Some(&i.tag)),
+            }
+            ui.add_space(20.0);
+        });
+    }
+
     fn main_left(&mut self, ui: &mut egui::Ui) {
+        if let Some((key, i)) = self.other() {
+            self.other_left(ui, &key, &i);
+            return;
+        }
         let (status, tone, checked, last, progress, busy, running, larp) = {
             let s = self.shared.lock().unwrap();
             (s.status.clone(), s.tone, s.checked, s.last_check, s.progress, s.busy, s.running, s.larp.clone())
@@ -1357,12 +1607,7 @@ impl App {
         }
         ui.label(RichText::new(text).size(16.0).color(tone.unwrap_or(Tone::Dim).color()));
         if let Some(p) = progress {
-            let w = ui.available_width().min(640.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, BORDER);
-            let mut fill = rect;
-            fill.set_width(rect.width() * p.clamp(0.0, 1.0));
-            ui.painter().rect_filled(fill, 3.0, ACCENT);
+            progress_line(ui, p);
         }
         ui.add_space(14.0);
 
@@ -1373,19 +1618,7 @@ impl App {
                 let title = if n.about { format!("About your {}", n.tag) } else { format!("What's new in {}{}", n.tag, if n.pre { "  (test build)" } else { "" }) };
                 ui.label(RichText::new(title).font(semi(16.0)));
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("notes").max_height(notes_h - 30.0).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_max_width(640.0);
-                    for (line, head) in &n.lines {
-                        if line.is_empty() {
-                            ui.add_space(4.0);
-                        } else if *head {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(line).font(semi(15.0)).color(FG));
-                        } else {
-                            ui.label(RichText::new(line).size(13.5).color(DIM));
-                        }
-                    }
-                });
+                notes_scroll(ui, &n.lines, notes_h - 30.0);
             } else {
                 ui.allocate_space(Vec2::new(10.0, notes_h));
             }
@@ -1401,16 +1634,7 @@ impl App {
             } else {
                 "Install"
             };
-            let b = egui::Button::new(RichText::new(label).font(semi(21.0)).color(Color32::from_rgb(20, 10, 16)))
-                .fill(if busy || running { Color32::from_rgb(90, 50, 70) } else { ACCENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(12)
-                .min_size(Vec2::new(200.0, 60.0));
-            let r = ui.add_enabled(!busy && !running, b);
-            if r.hovered() && !busy && !running {
-                ui.painter().rect_stroke(r.rect, 12.0, Stroke::new(2.0, ACCENT_HOVER), egui::StrokeKind::Outside);
-            }
-            if r.clicked() {
+            if play_button(ui, label, !busy && !running) {
                 self.play(ui.ctx());
             }
             ui.add_space(10.0);
@@ -1430,6 +1654,10 @@ impl App {
     }
 
     fn main_right(&mut self, ui: &mut egui::Ui) {
+        if let Some((key, i)) = self.other() {
+            self.other_right(ui, &key, &i);
+            return;
+        }
         let busy = self.busy();
         let gpu = self.shared.lock().unwrap().gpu.clone();
 
@@ -1533,7 +1761,8 @@ impl App {
         let busy = self.busy();
         let ctx = ui.ctx().clone();
         let l = c::layer();
-        page_title(ui, "Settings", &format!("For {}, and for Hotwire itself.", ln()));
+        let other = self.other();
+        page_title(ui, "Settings", &format!("For {}, and for Hotwire itself.", self.name()));
         ui.horizontal(|ui| {
             for (t, label) in [(Tab::Runner, "Runner & game"), (Tab::Updates, "Updates"), (Tab::Tools, "Tools"), (Tab::Shortcut, "Shortcut"), (Tab::Hotwire, "Hotwire")] {
                 let on = self.tab == t;
@@ -1551,6 +1780,9 @@ impl App {
             ui.set_max_width(820.0);
             match self.tab {
                 Tab::Runner => {
+                    if let Some((key, i)) = &other {
+                        card(ui, &i.name, |ui| self.other_program(ui, &ctx, key, i, busy));
+                    } else {
                     card(ui, &format!("{} folder", ln()), |ui| {
                         ui.label(RichText::new(self.root().display().to_string()).font(mono(13.0)));
                         let info = if self.info.have {
@@ -1571,6 +1803,7 @@ impl App {
                             }
                         });
                     });
+                    }
                     ui.add_space(12.0);
                     card(ui, "Runners folder", |ui| {
                         ui.label(RichText::new(c::runners_dir().display().to_string()).color(FG));
@@ -1596,6 +1829,12 @@ impl App {
                         });
                     });
                     ui.add_space(12.0);
+                    if let Some((_, i)) = &other {
+                        card(ui, "Game", |ui| {
+                            ui.label(RichText::new(format!("The game folder is set in {} itself.", i.name)).color(DIM));
+                        });
+                        return;
+                    }
                     card(ui, "Game", |ui| {
                         let g = self.info.game.as_ref().map(|g| g.join(c::GAME_EXE).display().to_string()).unwrap_or_else(|| "not set".into());
                         ui.label(RichText::new(g).font(mono(13.0)));
@@ -1616,6 +1855,23 @@ impl App {
                             self.settings.save();
                         }
                         ui.label(RichText::new("Also updates the Other runners you've installed, unless one is open.").size(13.0).color(DIM));
+                        if let Some((key, i)) = &other {
+                            let follows = match &i.want {
+                                ot::Want { pin: Some(_), .. } => format!("{} stays on {}.", i.name, i.tag),
+                                ot::Want { test: true, .. } => format!("{} gets its newest test build.", i.name),
+                                _ => format!("{} gets its newest stable version.", i.name),
+                            };
+                            ui.label(RichText::new(follows).color(DIM));
+                            ui.horizontal(|ui| {
+                                if ui.button("Versions").clicked() {
+                                    self.open_versions(&ctx, key.clone());
+                                }
+                                if ui.link(format!("{} releases", i.repo)).clicked() {
+                                    c::open_url(&format!("https://github.com/{}/releases", i.repo));
+                                }
+                            });
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Build").color(DIM));
                             if l != c::Layer::Larp {
@@ -1671,6 +1927,13 @@ impl App {
                 }
                 Tab::Tools => {
                     card(ui, "Tools", |ui| {
+                        if let Some((_, i)) = &other {
+                            ui.label(RichText::new(format!("These tools are for Hotwire's own runners. {} has its own, and its own logs, in its folder.", i.name)).color(DIM));
+                            if ui.button("Open folder").clicked() {
+                                c::open_path(&i.dir);
+                            }
+                            return;
+                        }
                         let have = self.info.have;
                         let own = !l.hotwire_starts();
                         let why = if self.shared.lock().unwrap().running {
@@ -1716,14 +1979,19 @@ impl App {
                 }
                 Tab::Shortcut => {
                     card(ui, "Start from a shortcut or from Steam", |ui| {
-                        let args = format!("--play {} --exit-on-close", l.key());
-                        ui.label(format!("Starts {} right away, with your Play as settings, and closes Hotwire when the game ends.", ln()));
+                        let name = self.name();
+                        let args = format!("--play {} --exit-on-close", other.as_ref().map_or(l.key(), |(k, _)| k.as_str()));
+                        ui.label(if other.is_some() {
+                            format!("Starts {name} right away, and closes Hotwire when {name} closes.")
+                        } else {
+                            format!("Starts {name} right away, with your Play as settings, and closes Hotwire when the game ends.")
+                        });
                         ui.add_space(4.0);
                         ui.label(RichText::new(format!("Hotwire.exe {args}")).font(mono(14.0)));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui.button("Create desktop shortcut").clicked() {
-                                match c::create_shortcut(&format!("{} (Hotwire)", ln()), &args) {
+                                match c::create_shortcut(&format!("{name} (Hotwire)"), &args) {
                                     Ok(p) => set_status(&self.shared, &ctx, format!("✓  Shortcut made: {}", p.display()), Tone::Good),
                                     Err(e) => set_status(&self.shared, &ctx, format!("Couldn't make the shortcut: {e}"), Tone::Bad),
                                 }
@@ -1735,7 +2003,7 @@ impl App {
                         });
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Steam: Games → Add a Non-Steam Game, pick Hotwire.exe, then paste the launch options into its Properties → Launch Options. Add --console s or --console x to pick the console for that start only. Runners: larp, larp-amd, vodka, revictory, bogdy.")
+                            RichText::new("Steam: Games → Add a Non-Steam Game, pick Hotwire.exe, then paste the launch options into its Properties → Launch Options. For Hotwire's own runners, add --console s or --console x to pick the console for that start only. Runners: larp, larp-amd, vodka, revictory, bogdy, and the ones you've installed from the lists.")
                                 .size(13.0)
                                 .color(DIM),
                         );
@@ -1805,7 +2073,7 @@ impl App {
         self.refresh_info();
         match page {
             Page::Runners | Page::Status => self.load_port(ctx, false),
-            Page::Notes if self.shared.lock().unwrap().releases.is_empty() => self.load_notes(ctx),
+            Page::Notes if self.other().is_none() && self.shared.lock().unwrap().releases.is_empty() => self.load_notes(ctx),
             _ => {}
         }
     }
@@ -2092,7 +2360,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(860.0);
             page_title(ui, "Runners", "Hotwire installs, updates and starts the runner you pick. Each keeps its own folder, saves and settings, so you can switch back and forth.");
-            if let Some(g) = &gpu {
+            if let Some(g) = gpu.as_ref().filter(|_| !suggested.is_empty()) {
                 let names: Vec<&str> = suggested.iter().map(|l| l.name()).collect();
                 ui.label(RichText::new(format!("Suggested for your {}: {}", g.name, names.join(", "))).color(DIM));
                 ui.add_space(10.0);
@@ -2194,7 +2462,7 @@ impl App {
         let before = self.settings.dir_of(l).cloned();
         self.settings.set_dir_of(l, dir);
         self.switch_layer(ctx, l);
-        if c::layer() == l {
+        if self.using(l) {
             if self.settings.hidden.remove(l.key()) {
                 self.settings.save();
             }
@@ -2212,7 +2480,7 @@ impl App {
 
     /// A runner the player has: the one in use, or one installed in its folder and not removed.
     fn is_mine(&self, l: c::Layer) -> bool {
-        l == c::layer() || (c::is_folder(l, &self.settings.root_of(l)) && !self.settings.hidden.contains(l.key()))
+        self.using(l) || (c::is_folder(l, &self.settings.root_of(l)) && !self.settings.hidden.contains(l.key()))
     }
 
     /// While Hotwire is busy: what it is doing, for pages other than Home.
@@ -2270,7 +2538,7 @@ impl App {
         mv: &mut Option<c::Layer>,
     ) {
         let mine = self.is_mine(l);
-        let cur = l == c::layer();
+        let cur = self.using(l);
         let root = self.settings.root_of(l);
         let have = c::is_folder(l, &root);
         let tag = c::installed_tag_for(l, &root);
@@ -2546,6 +2814,7 @@ impl App {
             LookUp(pw::Listed),
             Install(pw::Listed, ot::Offer),
             Play(String),
+            Use(String),
             ChooseExe(String),
             Folder(String),
             Remove(String),
@@ -2559,7 +2828,8 @@ impl App {
             shown += 1;
             let inst = self.others.get(&b.key).cloned();
             let offer = offers.get(&b.key).cloned();
-            card_frame(ui, false, |ui| {
+            let cur = inst.is_some() && self.settings.other.as_deref() == Some(b.key.as_str());
+            card_frame(ui, cur, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&b.name).font(semi(17.0)));
                     if !b.gpus.is_empty() {
@@ -2588,11 +2858,16 @@ impl App {
                         let big = |t: &str| egui::Button::new(RichText::new(t).font(semi(14.0)).color(Color32::from_rgb(20, 10, 16))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(72.0, 30.0));
                         match &inst {
                             Some(i) => {
+                                if cur {
+                                    badge(ui, "✓  In use", Badge::Ok);
+                                } else if ui.add_enabled(!busy, big("Use")).on_hover_text(format!("Switches to {}: Home starts it", b.name)).clicked() {
+                                    act = Some(Act::Use(b.key.clone()));
+                                }
                                 if i.exe.is_some() {
-                                    if ui.add_enabled(!busy, big("Play")).on_hover_text(format!("Starts {}", i.dir.join(i.exe.clone().unwrap_or_default()).display())).clicked() {
+                                    if ui.add_enabled(!busy, egui::Button::new("Play")).on_hover_text(format!("Starts {}", i.dir.join(i.exe.clone().unwrap_or_default()).display())).clicked() {
                                         act = Some(Act::Play(b.key.clone()));
                                     }
-                                } else if ui.add_enabled(!busy, big("Choose exe...")).on_hover_text("Pick which exe Play starts").clicked() {
+                                } else if ui.add_enabled(!busy, egui::Button::new("Choose exe...")).on_hover_text("Pick which exe Play starts").clicked() {
                                     act = Some(Act::ChooseExe(b.key.clone()));
                                 }
                                 if let Some(Ok(Some(o @ ot::Offer::Install { tag, .. }))) = &offer {
@@ -2677,14 +2952,8 @@ impl App {
                     ctx2.request_repaint();
                 });
             }
-            Act::Play(key) => {
-                if let Some(i) = self.others.get(&key) {
-                    match ot::start(i) {
-                        Ok(child) => started_other(&self.shared, &ctx, key, i.name.clone(), child),
-                        Err(e) => set_status(&self.shared, &ctx, e, Tone::Bad),
-                    }
-                }
-            }
+            Act::Play(key) => self.play_other(&ctx, &key),
+            Act::Use(key) => self.use_other(&ctx, &key),
             Act::ChooseExe(key) => self.choose_other_exe(&key),
             Act::Folder(key) => {
                 let Some(i) = self.others.get(&key).cloned() else { return shown };
@@ -2884,11 +3153,19 @@ impl App {
         }
         self.others.remove(key);
         ot::save(&self.others);
+        if self.settings.other.as_deref() == Some(key) {
+            self.settings.other = None;
+            self.settings.save();
+        }
         set_status(&self.shared, ctx, format!("Removed {} from your runners. Its files are still in {}.", i.name, i.dir.display()), Tone::Dim);
     }
 
     // ---------- Release notes
     fn notes_page(&mut self, ui: &mut egui::Ui) {
+        if let Some((key, i)) = self.other() {
+            self.other_notes_page(ui, &key, &i);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let (rels, busy) = {
             let s = self.shared.lock().unwrap();
@@ -2927,22 +3204,7 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
-            for (i, r) in rels.iter().enumerate() {
-                let mut head = format!("{}   ·   {}", r.tag, r.date);
-                if r.pre {
-                    head.push_str("   ·   test build");
-                }
-                if installed.as_deref() == Some(r.tag.as_str()) {
-                    head.push_str("   ·   installed");
-                }
-                card(ui, "", |ui| {
-                    egui::CollapsingHeader::new(RichText::new(head).font(semi(16.0)))
-                        .id_salt(("rel", &r.tag))
-                        .default_open(i == 0)
-                        .show(ui, |ui| notes_ui(ui, &r.lines));
-                });
-                ui.add_space(8.0);
-            }
+            rel_cards(ui, &rels, installed.as_deref());
             ui.add_space(20.0);
         });
     }
@@ -2954,6 +3216,17 @@ impl App {
         let l = c::layer();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(820.0);
+            if let Some((_, i)) = self.other() {
+                page_title(ui, "Saves", &format!("{}'s saves.", i.name));
+                card(ui, &format!("{} keeps its saves itself", i.name), |ui| {
+                    ui.label(RichText::new(i.dir.display().to_string()).font(mono(13.0)));
+                    ui.label(RichText::new(format!("{} chooses where its saves and settings go: often in its own folder. Hotwire doesn't copy them.", i.name)).size(13.0).color(DIM));
+                    if ui.button("Open folder").clicked() {
+                        c::open_path(&i.dir);
+                    }
+                });
+                return;
+            }
             page_title(ui, "Saves", &format!("{}'s saves, and the saves of your other runners.", ln()));
             if let Some((text, tone)) = &self.saves_note {
                 ui.label(RichText::new(text).color(tone.color()));
@@ -3103,6 +3376,16 @@ impl App {
         let l = c::layer();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(820.0);
+            if let Some((_, i)) = self.other() {
+                page_title(ui, "Mods", &format!("Mods for {}.", i.name));
+                card(ui, "", |ui| {
+                    ui.label(format!("{} handles mods itself: see its own launcher and README.", i.name));
+                    if ui.button("Open folder").clicked() {
+                        c::open_path(&i.dir);
+                    }
+                });
+                return;
+            }
             page_title(ui, "Mods", &format!("{} loads the .dll and .asi mods in its mods folder when the game starts.", ln()));
             if !l.hotwire_starts() {
                 card(ui, "", |ui| {
@@ -3199,6 +3482,7 @@ impl App {
         // An Other runner to install, or to start (by Portwatch key).
         let mut get_other: Option<pw::Listed> = None;
         let mut play_other: Option<String> = None;
+        let mut use_other: Option<String> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(860.0);
             page_title(ui, "Port status", "How far each runner has got, from player test reports on Portwatch VI.");
@@ -3228,7 +3512,11 @@ impl App {
                     ui.add_space(10.0);
                     for (i, b) in r.ranked.iter().take(15).enumerate() {
                         let ours = c::LAYERS.into_iter().find(|l| l.portwatch_key() == b.key);
-                        card_frame(ui, ours == Some(c::layer()), |ui| {
+                        let cur = match ours {
+                            Some(l) => self.using(l),
+                            None => self.other().is_some_and(|(k, _)| k == b.key),
+                        };
+                        card_frame(ui, cur, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("#{}", i + 1)).font(semi(18.0)).color(DIM));
                                 ui.label(RichText::new(&b.name).font(semi(17.0)));
@@ -3243,11 +3531,14 @@ impl App {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if let Some(l) = ours {
                                         let have = c::is_folder(l, &self.settings.root_of(l));
-                                        if l != c::layer() && ui.add_enabled(!busy && (have || !c::is_gone(l)), egui::Button::new(if have { "Use" } else { "Install" })).clicked() {
+                                        if !cur && ui.add_enabled(!busy && (have || !c::is_gone(l)), egui::Button::new(if have { "Use" } else { "Install" })).clicked() {
                                             pick = Some(l);
                                         }
                                     } else if let Some(repo) = &b.repo {
                                         if let Some(i) = self.others.get(&b.key) {
+                                            if !cur && ui.add_enabled(!busy, egui::Button::new("Use")).clicked() {
+                                                use_other = Some(b.key.clone());
+                                            }
                                             if i.exe.is_some() && ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
                                                 play_other = Some(b.key.clone());
                                             }
@@ -3321,12 +3612,72 @@ impl App {
         if let Some(b) = get_other {
             self.start_other_install(&ctx, b);
         }
-        if let Some((k, i)) = play_other.and_then(|k| self.others.get(&k).cloned().map(|i| (k, i))) {
-            match ot::start(&i) {
-                Ok(child) => started_other(&self.shared, &ctx, k, i.name, child),
-                Err(e) => set_status(&self.shared, &ctx, e, Tone::Bad),
+        if let Some(k) = play_other {
+            self.play_other(&ctx, &k);
+        }
+        if let Some(k) = use_other {
+            self.use_other(&ctx, &k);
+        }
+    }
+}
+
+fn progress_line(ui: &mut egui::Ui, p: f32) {
+    let w = ui.available_width().min(640.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, BORDER);
+    let mut fill = rect;
+    fill.set_width(rect.width() * p.clamp(0.0, 1.0));
+    ui.painter().rect_filled(fill, 3.0, ACCENT);
+}
+
+/// Release notes on Home, scrolling in the height there is.
+fn notes_scroll(ui: &mut egui::Ui, lines: &[(String, bool)], height: f32) {
+    egui::ScrollArea::vertical().id_salt("notes").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(640.0);
+        for (line, head) in lines {
+            if line.is_empty() {
+                ui.add_space(4.0);
+            } else if *head {
+                ui.add_space(4.0);
+                ui.label(RichText::new(line).font(semi(15.0)).color(FG));
+            } else {
+                ui.label(RichText::new(line).size(13.5).color(DIM));
             }
         }
+    });
+}
+
+/// Home's big button; true when it was clicked.
+fn play_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let b = egui::Button::new(RichText::new(label).font(semi(21.0)).color(Color32::from_rgb(20, 10, 16)))
+        .fill(if enabled { ACCENT } else { Color32::from_rgb(90, 50, 70) })
+        .stroke(Stroke::NONE)
+        .corner_radius(12)
+        .min_size(Vec2::new(200.0, 60.0));
+    let r = ui.add_enabled(enabled, b);
+    if r.hovered() && enabled {
+        ui.painter().rect_stroke(r.rect, 12.0, Stroke::new(2.0, ACCENT_HOVER), egui::StrokeKind::Outside);
+    }
+    r.clicked()
+}
+
+/// One card per release on the Release notes page, the newest one open.
+fn rel_cards(ui: &mut egui::Ui, rels: &[RelNote], installed: Option<&str>) {
+    for (i, r) in rels.iter().enumerate() {
+        let mut head = format!("{}   ·   {}", r.tag, r.date);
+        if r.pre {
+            head.push_str("   ·   test build");
+        }
+        if installed == Some(r.tag.as_str()) {
+            head.push_str("   ·   installed");
+        }
+        card(ui, "", |ui| {
+            egui::CollapsingHeader::new(RichText::new(head).font(semi(16.0)))
+                .id_salt(("rel", &r.tag))
+                .default_open(i == 0)
+                .show(ui, |ui| notes_ui(ui, &r.lines));
+        });
+        ui.add_space(8.0);
     }
 }
 
@@ -3369,9 +3720,10 @@ enum Which {
 /// Counts the time an Other runner is open, on a worker thread.
 fn started_other(sh: &SharedRef, ctx: &egui::Context, key: String, name: String, mut child: std::process::Child) {
     set_status(sh, ctx, format!("Started {name}."), Tone::Good);
-    let ctx = ctx.clone();
+    let (sh, ctx) = (sh.clone(), ctx.clone());
     thread::spawn(move || {
         played::watch(&key, &mut child);
+        sh.lock().unwrap().game_ended = true;
         ctx.request_repaint();
     });
 }
@@ -3861,6 +4213,13 @@ impl eframe::App for App {
                     sh.lock().unwrap().found = Some(found);
                     ctx2.request_repaint();
                 });
+            } else if self.other().is_some() {
+                // Hotwire's own runners rest: nothing of theirs is asked for, checked or downloaded.
+                self.refresh_info();
+                self.check_self(&ctx, self.settings.auto_self);
+                if !self.settings.auto_update {
+                    set_status(&self.shared, &ctx, "Automatic update check is off.", Tone::Dim);
+                }
             } else {
                 self.first_run();
                 self.offer_saves(&ctx);
@@ -3910,7 +4269,7 @@ impl eframe::App for App {
         if self.last_self.elapsed() > Duration::from_secs(6 * 3600) {
             self.check_self(&ctx, self.settings.auto_self);
         }
-        if self.settings.auto_update && self.page != Page::Welcome && self.last_auto.elapsed() > Duration::from_secs(6 * 3600) && !self.busy() {
+        if self.settings.auto_update && self.other().is_none() && self.page != Page::Welcome && self.last_auto.elapsed() > Duration::from_secs(6 * 3600) && !self.busy() {
             self.start_update(&ctx, false);
         }
         // Installed Other runners: after the runner in use, so the two never download at once.

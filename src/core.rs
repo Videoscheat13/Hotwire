@@ -562,6 +562,10 @@ pub struct Settings {
     pub test_builds: BTreeSet<String>,
     /// Copy the saves before each start and each update.
     pub save_copies: bool,
+    /// The Other runner in use, by its key in others.json. None: `layer` is.
+    pub other: Option<String>,
+    /// While `--play` runs another runner: the `other` to keep in settings.ini.
+    pub saved_other: Option<Option<String>>,
 }
 
 impl Settings {
@@ -602,6 +606,8 @@ impl Settings {
             runners_dir,
             test_builds,
             save_copies: get("saveCopies").map(|v| v != "0").unwrap_or(true),
+            other: get("other"),
+            saved_other: None,
         }
     }
 
@@ -651,6 +657,9 @@ impl Settings {
         }
         if !self.save_copies {
             m.insert("saveCopies".into(), "0".into());
+        }
+        if let Some(k) = self.saved_other.as_ref().unwrap_or(&self.other) {
+            m.insert("other".into(), k.clone());
         }
         let _ = fs::create_dir_all(app_dir());
         let _ = write_ini(&Self::file(), &m);
